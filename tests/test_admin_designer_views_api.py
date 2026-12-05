@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -7,11 +8,12 @@ from fastapi.testclient import TestClient
 import app.api.v1.auth as auth_module
 from app.core.database import SessionLocal
 from app.main import app
-from app.models import AdminRole, AdminUser, Designer, DesignerSourceName, Product, ProductListing, ProductListingImage, ProductListingMember, Source, SourceSetting
+from app.models import AdminRole, AdminUser, CatalogPresenceState, Designer, DesignerSourceName, Product, ProductListing, ProductListingImage, ProductListingMember, Source, SourceSetting
 from app.schemas.auth import AdminRoleCreateRequest, AdminUserCreateRequest
 from app.services.auth.admin_accounts_service import AdminAccountsService
 from app.services.catalog.designer_catalog_sync_service import DesignerCatalogSyncService
 from app.services.catalog.admin_editor_service import AdminEditorService
+from app.services.catalog.designer_support import normalize_designer_text
 from app.services.catalog.product_ingest_service import ProductIngestService
 
 
@@ -136,7 +138,8 @@ def test_designer_new_marks_flow_and_independent_resets(monkeypatch) -> None:
 
         brands_reset = client.post("/api/v1/admin/designers/brands/mark-all-viewed")
         assert brands_reset.status_code == 200
-        assert brands_reset.json() == {"ok": True, "marked": 1}
+        assert brands_reset.json()["ok"] is True
+        assert brands_reset.json()["marked"] == 1
 
         row, designer = _editor_row_and_designer(client, brand_a)
         assert row is not None and designer is not None
@@ -145,7 +148,8 @@ def test_designer_new_marks_flow_and_independent_resets(monkeypatch) -> None:
 
         designers_reset = client.post("/api/v1/admin/designers/designers/mark-all-viewed")
         assert designers_reset.status_code == 200
-        assert designers_reset.json() == {"ok": True, "marked": 1}
+        assert designers_reset.json()["ok"] is True
+        assert designers_reset.json()["marked"] == 1
 
         row, designer = _editor_row_and_designer(client, brand_a)
         assert row is not None and designer is not None
@@ -167,7 +171,8 @@ def test_designer_new_marks_flow_and_independent_resets(monkeypatch) -> None:
         assert designer_a is not None and designer_a["is_new"] is True
 
         brands_reset_b = client.post("/api/v1/admin/designers/brands/mark-all-viewed")
-        assert brands_reset_b.json() == {"ok": True, "marked": 1}
+        assert brands_reset_b.json()["ok"] is True
+        assert brands_reset_b.json()["marked"] == 1
 
         row_b, _ = _editor_row_and_designer(client, brand_b)
         _, designer_a = _editor_row_and_designer(client, brand_a)
@@ -176,7 +181,8 @@ def test_designer_new_marks_flow_and_independent_resets(monkeypatch) -> None:
 
         designers_reset_b = client.post("/api/v1/admin/designers/designers/mark-all-viewed")
         # The designer re-became NEW after the BrandB arrival, so the reset re-views it.
-        assert designers_reset_b.json() == {"ok": True, "marked": 1}
+        assert designers_reset_b.json()["ok"] is True
+        assert designers_reset_b.json()["marked"] == 1
         _, designer_a = _editor_row_and_designer(client, brand_a)
         assert designer_a is not None and designer_a["is_new"] is False
     finally:
@@ -228,6 +234,65 @@ def test_designer_new_marks_are_per_admin(monkeypatch) -> None:
         db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).delete(synchronize_session=False)
         db.commit()
         db.close()
+
+def test_mark_all_viewed_acknowledges_again_brands_and_designers(monkeypatch) -> None:
+    """«Отметить все просмотренным» должно снимать и бейдж AGAIN."""
+    client = _login_client(monkeypatch, login="superadmin", password="Q7m2Lx9pRt")
+    db = SessionLocal()
+    marker = uuid4().hex[:12]
+    brand = f"Again Brand {marker}"
+    source_id: int | None = None
+    product_ids: list[int] = []
+    listing_ids: list[int] = []
+    try:
+        source = _create_source(db, marker)
+        source_id = int(source.id)
+        product = _ingest_product(db, source_id=source_id, marker=f"{marker}-a", brand=brand)
+        product_ids.append(int(product.id))
+        listing_ids.append(int(product.primary_listing_id or 0))
+        db.commit()
+
+        DesignerCatalogSyncService(db).reconcile(sync_product_links=True)
+        db.commit()
+
+        normalized = normalize_designer_text(brand)
+        reappeared_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        for entity_kind in ("brand", "designer"):
+            db.merge(CatalogPresenceState(
+                entity_kind=entity_kind,
+                entity_key=normalized,
+                product_count=1,
+                is_auto_tracked=True,
+                last_reappeared_at=reappeared_at,
+            ))
+        db.commit()
+
+        row, designer = _editor_row_and_designer(client, brand)
+        assert row is not None and row["is_again"] is True
+        assert designer is not None and designer["is_again"] is True
+
+        brands_reset = client.post("/api/v1/admin/designers/brands/mark-all-viewed")
+        assert brands_reset.status_code == 200
+        assert brands_reset.json()["marked_again"] >= 1
+
+        row, _ = _editor_row_and_designer(client, brand)
+        assert row is not None and row["is_again"] is False
+
+        designers_reset = client.post("/api/v1/admin/designers/designers/mark-all-viewed")
+        assert designers_reset.status_code == 200
+        assert designers_reset.json()["marked_again"] >= 1
+
+        _, designer = _editor_row_and_designer(client, brand)
+        assert designer is not None and designer["is_again"] is False
+    finally:
+        _cleanup_products(db, product_ids, listing_ids, source_id)
+        db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).delete(synchronize_session=False)
+        db.query(CatalogPresenceState).filter(
+            CatalogPresenceState.entity_key == normalize_designer_text(brand),
+        ).delete(synchronize_session=False)
+        db.commit()
+        db.close()
+
 
 def test_single_brand_and_designer_view_endpoints(monkeypatch) -> None:
     client = _login_client(monkeypatch, login="superadmin", password="Q7m2Lx9pRt")

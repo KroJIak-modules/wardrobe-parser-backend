@@ -175,6 +175,57 @@ def test_again_product_appears_in_new_filter_until_acknowledged(monkeypatch) -> 
         db.close()
 
 
+def test_mark_all_viewed_endpoint_acknowledges_again_products(monkeypatch) -> None:
+    """«Отметить всё просмотренным» должно снимать и бейдж AGAIN."""
+    client = _login_client(monkeypatch, login="superadmin", password="Q7m2Lx9pRt")
+    db = SessionLocal()
+    marker = uuid4().hex[:12]
+    source_id: int | None = None
+    product_id: int | None = None
+    try:
+        source = _create_source(db, marker)
+        source_id = int(source.id)
+        product = _ingest_product(db, source_id=source.id, marker=marker)
+        product_id = int(product.id)
+        listing = db.query(ProductListing).filter_by(id=product.primary_listing_id).one()
+        item = {
+            "url": listing.url, "handle": listing.handle, "title": listing.source_title,
+            "designer": "Views Test Designer", "source_weight_grams": 500,
+            "orderability_status": "sold_out",
+            "variants": [{"title": "UNI", "price": 120, "currency": "RUB", "available": False}],
+            "images": ["https://images.example/again-all.jpg"],
+        }
+        db.commit()
+        assert client.post(f"/api/v1/admin/products/{product_id}/view").status_code == 200
+        ProductIngestService(db).apply_batch(source_id=source.id, items=[item], track_reappearance=True)
+        item["orderability_status"] = "orderable"
+        item["variants"][0]["available"] = True
+        ProductIngestService(db).apply_batch(source_id=source.id, items=[item], track_reappearance=True)
+        db.commit()
+
+        before = client.get(f"/api/v1/admin/products/table?new_only=1&source_id={source.id}")
+        assert before.status_code == 200
+        row = next(row for row in before.json()["items"] if row["id"] == product_id)
+        assert row["is_again"] is True
+
+        mark = client.post(f"/api/v1/admin/products/mark-all-viewed?new_only=1&source_id={source.id}")
+        assert mark.status_code == 200
+        assert mark.json()["marked_again"] >= 1
+
+        after = client.get(f"/api/v1/admin/products/table?new_only=1&source_id={source.id}")
+        assert after.status_code == 200
+        assert all(row["id"] != product_id for row in after.json()["items"])
+
+        full = client.get(f"/api/v1/admin/products/table?limit=500&offset=0&source_id={source.id}")
+        assert full.status_code == 200
+        item_by_id = {row["id"]: row for row in full.json()["items"]}
+        assert item_by_id[product_id]["is_again"] is False
+        assert item_by_id[product_id]["is_new"] is False
+    finally:
+        db.rollback()
+        db.close()
+
+
 def test_view_endpoint_unknown_product_returns_404(monkeypatch) -> None:
     client = _login_client(monkeypatch, login="superadmin", password="Q7m2Lx9pRt")
     response = client.post("/api/v1/admin/products/999999999/view")
@@ -304,11 +355,13 @@ def test_mark_all_viewed_endpoint_respects_filters_and_is_idempotent(monkeypatch
 
         first_mark = client.post("/api/v1/admin/products/mark-all-viewed")
         assert first_mark.status_code == 200
-        assert first_mark.json() == {"ok": True, "marked": 2}
+        assert first_mark.json()["ok"] is True
+        assert first_mark.json()["marked"] == 2
 
         repeat_mark = client.post("/api/v1/admin/products/mark-all-viewed")
         assert repeat_mark.status_code == 200
-        assert repeat_mark.json() == {"ok": True, "marked": 0}
+        assert repeat_mark.json()["ok"] is True
+        assert repeat_mark.json()["marked"] == 0
 
         table = client.get("/api/v1/admin/products/table?limit=500&offset=0")
         items = {item["id"]: item for item in table.json()["items"]}
@@ -351,7 +404,8 @@ def test_mark_all_viewed_endpoint_new_only_marks_only_unseen(monkeypatch) -> Non
 
         mark_new = client.post("/api/v1/admin/products/mark-all-viewed?new_only=1")
         assert mark_new.status_code == 200
-        assert mark_new.json() == {"ok": True, "marked": 1}
+        assert mark_new.json()["ok"] is True
+        assert mark_new.json()["marked"] == 1
 
         new_only_table = client.get("/api/v1/admin/products/table?limit=500&offset=0&new_only=1")
         assert new_only_table.json()["items"] == []

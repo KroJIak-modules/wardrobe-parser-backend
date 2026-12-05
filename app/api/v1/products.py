@@ -419,8 +419,8 @@ def mark_all_admin_products_viewed(
     admin: AdminAuthContext = Depends(require_permission("control.products.read")),
     db: Session = Depends(get_db),
 ) -> dict:
-    marked = AdminProductViewService(db, admin.user_id).mark_all_products_viewed(**filters)
-    return {"ok": True, "marked": marked}
+    result = AdminProductViewService(db, admin.user_id).mark_all_products_viewed(**filters)
+    return {"ok": True, **result}
 
 
 @router.get("/products/pricing-example", dependencies=[Depends(require_permission("control.pricing.read"))])

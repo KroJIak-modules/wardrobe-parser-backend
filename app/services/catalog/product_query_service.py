@@ -1372,6 +1372,8 @@ class ProductQueryService:
             "gender_is_manual": bool(getattr(product, "gender_is_manual", False)),
             "availability_mode": str(product.availability_mode),
             "visibility_status": str(product.visibility_status),
+            # Ручное скрытие отличается от скрытия брендом или источником.
+            "is_manually_hidden": bool(product.is_manually_hidden),
             "lifecycle_status": str(product.lifecycle_status),
             "manual_weight_grams": int(product.manual_weight_grams) if product.manual_weight_grams is not None else None,
             "auto_weight_grams": int(product.weight_rule.weight_grams) if product.weight_rule is not None and product.weight_rule.weight_grams is not None else None,

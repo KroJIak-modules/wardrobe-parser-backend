@@ -129,6 +129,9 @@ class AdminEditorService:
             "title": str(payload.get("title") or "").strip(),
             "image_url": str(image_urls[0]).strip() if image_urls else None,
             "visibility_status": "hidden" if str(payload.get("visibility_status") or "").strip().lower() == "hidden" else "visible",
+            # Ручное скрытие отличается от скрытия брендом или источником:
+            # только ручное скрытие снимается из структуры витрины.
+            "is_manually_hidden": bool(payload.get("is_manually_hidden")),
             "orderability_status": str(payload.get("orderability_status") or "").strip().lower() or "unavailable",
             "status_reason": str(payload.get("status_reason") or "").strip() or None,
             "assigned_filter_titles": [str(item).strip() for item in payload.get("internal_category_names") or [] if str(item).strip()],
@@ -212,6 +215,9 @@ class AdminEditorService:
                 "title": self.products._effective_title(product, primary_listing),
                 "image_urls": ([image_url] if image_url else []),
                 "visibility_status": str(product.visibility_status or "visible"),
+                # Ручное скрытие отличается от скрытия брендом или источником:
+                # только ручное скрытие снимается из структуры витрины.
+                "is_manually_hidden": bool(getattr(product, "is_manually_hidden", False)),
                 "orderability_status": effective_orderability_status,
                 "status_reason": effective_status_reason,
                 "internal_category_names": assigned_titles,
@@ -699,12 +705,15 @@ class AdminEditorService:
             "categories": categories_payload,
             "custom_catalogs": custom_catalogs_payload,
             "filter_assignment_rebuild": filter_assignment_rebuild,
+            # Скрытые вручную товары: только они управляются из структуры витрины.
+            # Товары, скрытые брендом или источником, живут по своим правилам,
+            # поэтому в список ручных скрытий не попадают.
             "hidden_product_ids": [
                 int(product_id)
                 for product_id, in (
                     self.db.query(Product.id)
                     .filter(Product.lifecycle_status == "active")
-                    .filter(Product.visibility_status == "hidden")
+                    .filter(Product.is_manually_hidden.is_(True))
                     .order_by(Product.id.asc())
                     .all()
                 )
@@ -934,31 +943,36 @@ class AdminEditorService:
 
         normalized_hidden_ids = sorted({int(product_id) for product_id in hidden_product_ids if int(product_id or 0) > 0})
         requested_hidden_set = set(normalized_hidden_ids)
-        current_hidden_ids = {
+        current_manual_ids = {
             int(product_id)
             for product_id, in (
                 self.db.query(Product.id)
                 .filter(Product.lifecycle_status == "active")
-                .filter(Product.visibility_status == "hidden")
+                .filter(Product.is_manually_hidden.is_(True))
                 .all()
             )
         }
-        to_hide = [product_id for product_id in normalized_hidden_ids if product_id not in current_hidden_ids]
-        to_show = [product_id for product_id in current_hidden_ids if product_id not in requested_hidden_set]
+        to_hide = [product_id for product_id in normalized_hidden_ids if product_id not in current_manual_ids]
+        to_show = [product_id for product_id in current_manual_ids if product_id not in requested_hidden_set]
 
+        # Ручное скрытие живёт отдельным флагом: иначе следующий пересчёт
+        # видимости вернул бы товар на витрину.
         if to_show:
             (
                 self.db.query(Product)
                 .filter(Product.id.in_(to_show))
-                .update({Product.visibility_status: "visible"}, synchronize_session=False)
+                .update({Product.is_manually_hidden: False}, synchronize_session=False)
             )
         if to_hide:
             (
                 self.db.query(Product)
                 .filter(Product.id.in_(to_hide))
-                .update({Product.visibility_status: "hidden"}, synchronize_session=False)
+                .update({Product.is_manually_hidden: True}, synchronize_session=False)
             )
         self.db.flush()
+        # Итоговую видимость считаем по всем причинам: скрытие брендом или
+        # источником сохраняется, а ручное скрытие остаётся стойким.
+        ProductVisibilityService(self.db).refresh_product_ids(to_hide + to_show)
         # Скрытие товаров меняет публичные счётчики брендов.
         self._designer_editor_state_cache = None
         state_cache().invalidate()

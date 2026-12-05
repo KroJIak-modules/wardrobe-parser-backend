@@ -109,14 +109,25 @@ class AdminDesignerViewService:
         self.db.commit()
         state_cache().invalidate()
 
-    def mark_all_brands_viewed(self) -> int:
+    def mark_all_brands_viewed(self) -> dict[str, int]:
         marked = self.views.mark_all_brands_viewed(admin_user_id=self.admin_user_id)
+        # Бренды с бейджем AGAIN остаются непросмотренными, пока их
+        # появление не подтверждено, поэтому подтверждаем и его.
+        marked_again = self.again_views.mark_all_viewed(
+            admin_user_id=self.admin_user_id,
+            entity_kind="brand",
+        )
         self.db.commit()
         state_cache().invalidate()
-        return marked
+        return {"marked": int(marked), "marked_again": int(marked_again)}
 
-    def mark_all_designers_viewed(self) -> int:
+    def mark_all_designers_viewed(self) -> dict[str, int]:
         marked = self.views.mark_all_designers_viewed(admin_user_id=self.admin_user_id)
+        # То же для дизайнеров: подтверждаем появление, а не только просмотр.
+        marked_again = self.again_views.mark_all_viewed(
+            admin_user_id=self.admin_user_id,
+            entity_kind="designer",
+        )
         self.db.commit()
         state_cache().invalidate()
-        return marked
+        return {"marked": int(marked), "marked_again": int(marked_again)}

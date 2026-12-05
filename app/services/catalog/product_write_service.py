@@ -103,10 +103,23 @@ class ProductWriteService:
         return product
 
     def _primary_listing_or_error(self, product):
-        listing = product.primary_listing or (product.memberships[0].listing if product.memberships else None)
+        listing = self._optional_primary_listing(product)
         if listing is None:
             raise ValidationError("У товара нет основного listing")
         return listing
+
+    @staticmethod
+    def _optional_primary_listing(product):
+        """Основной listing товара либо None, если у товара его нет."""
+        return product.primary_listing or (product.memberships[0].listing if product.memberships else None)
+
+    @staticmethod
+    def _payload_requires_listing(payload: dict) -> bool:
+        """Нужны ли изменения галереи основной listing товара."""
+        reset_to_default = {str(item).strip() for item in payload.get("reset_to_default") or []}
+        if "images" in payload or "gallery_listing_id" in payload:
+            return True
+        return bool(reset_to_default & {"hidden_source_image_urls", "manual_image_urls", "manual_image_order"})
 
     @staticmethod
     def _manual_listing(product):
@@ -960,7 +973,11 @@ class ProductWriteService:
             if not self._listing_belongs_to_product(product_id=int(product.id), listing_id=primary_listing_id):
                 raise ValidationError("primary_listing_id не принадлежит товару")
             product.primary_listing_id = primary_listing_id
-        listing = self._primary_listing_or_error(product)
+        # Товар без основного listing (старые записи без источника) всё равно
+        # можно скрыть: видимость от listing не зависит.
+        listing = self._optional_primary_listing(product)
+        if listing is None and self._payload_requires_listing(payload):
+            raise ValidationError("У товара нет основного listing")
         presentation = product.presentation
         manual_listing = self._manual_listing(product)
         brand_override_changed = False
@@ -1060,7 +1077,9 @@ class ProductWriteService:
             )
 
         images_patch = payload.get("images") if isinstance(payload.get("images"), dict) else None
-        gallery_listing = self._listing_for_gallery_or_error(product=product, listing_id=self._int_or_none(payload.get("gallery_listing_id")))
+        gallery_listing = None
+        if "images" in reset_to_default or images_patch is not None:
+            gallery_listing = self._listing_for_gallery_or_error(product=product, listing_id=self._int_or_none(payload.get("gallery_listing_id")))
         if "images" in reset_to_default:
             self.products.replace_gallery_scope_with_source_images(
                 product_id=int(product.id),
@@ -1083,7 +1102,8 @@ class ProductWriteService:
             self.db.flush()
             self.db.expire(product)
             DesignerCatalogSyncService(self.db).reconcile(sync_product_links=True)
-        self._sync_weight_state(product=product, listing=listing)
+        if listing is not None:
+            self._sync_weight_state(product=product, listing=listing)
         self.site_sort_prices.refresh_product_ids([int(product.id)], commit=False)
         DesignerCatalogSyncService(self.db).reconcile(sync_product_links=False)
         self.visibility.refresh_product_ids([int(product.id)])

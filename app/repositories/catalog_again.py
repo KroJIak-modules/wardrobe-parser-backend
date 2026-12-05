@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -148,6 +148,38 @@ class AdminAgainViewRepository:
             )
         )
         return True
+
+    def mark_products_viewed_from_scope(self, *, admin_user_id: int, product_ids_scope) -> int:
+        """Подтвердить появления товаров из готового набора id одним проходом."""
+        scope_keys = select(cast(product_ids_scope.c.product_id, String))
+        rows = (
+            self.session.query(CatalogPresenceState.entity_key, CatalogPresenceState.last_reappeared_at)
+            .filter(CatalogPresenceState.entity_kind == "product")
+            .filter(CatalogPresenceState.last_reappeared_at.isnot(None))
+            .filter(CatalogPresenceState.entity_key.in_(scope_keys))
+            .all()
+        )
+        if not rows:
+            return 0
+        for entity_key, event_at in rows:
+            self.session.execute(
+                insert(AdminAgainView)
+                .values(
+                    admin_user_id=int(admin_user_id),
+                    entity_kind="product",
+                    entity_key=str(entity_key),
+                    viewed_event_at=event_at,
+                )
+                .on_conflict_do_update(
+                    index_elements=[
+                        AdminAgainView.admin_user_id,
+                        AdminAgainView.entity_kind,
+                        AdminAgainView.entity_key,
+                    ],
+                    set_={"viewed_event_at": event_at},
+                )
+            )
+        return len(rows)
 
     def mark_all_viewed(self, *, admin_user_id: int, entity_kind: str) -> int:
         normalized_kind = str(entity_kind).strip().lower()

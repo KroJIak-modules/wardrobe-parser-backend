@@ -35,8 +35,8 @@ def mark_all_admin_brand_views_viewed(
     admin: AdminAuthContext = Depends(require_permission("control.designers.edit")),
     db: Session = Depends(get_db),
 ) -> dict:
-    marked = AdminDesignerViewService(db, admin.user_id).mark_all_brands_viewed()
-    return {"ok": True, "marked": marked}
+    result = AdminDesignerViewService(db, admin.user_id).mark_all_brands_viewed()
+    return {"ok": True, **result}
 
 
 @router.post("/admin/designers/brands/view")
@@ -66,8 +66,8 @@ def mark_all_admin_designer_views_viewed(
     admin: AdminAuthContext = Depends(require_permission("control.designers.edit")),
     db: Session = Depends(get_db),
 ) -> dict:
-    marked = AdminDesignerViewService(db, admin.user_id).mark_all_designers_viewed()
-    return {"ok": True, "marked": marked}
+    result = AdminDesignerViewService(db, admin.user_id).mark_all_designers_viewed()
+    return {"ok": True, **result}
 
 
 @router.post("/admin/designers/designers/{designer_id}/view")

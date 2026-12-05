@@ -57,7 +57,7 @@ class AdminProductViewService:
         self.views.mark_products_viewed(admin_user_id=self.admin_user_id, product_ids=existing_ids)
         self.db.commit()
 
-    def mark_all_products_viewed(self, **filters) -> int:
+    def mark_all_products_viewed(self, **filters) -> dict[str, int]:
         """Mark every product matching the admin table filters as viewed in one statement."""
         scope = ProductQueryService(self.db).filtered_product_ids_subquery(
             admin_user_id=self.admin_user_id,
@@ -68,5 +68,11 @@ class AdminProductViewService:
             admin_user_id=self.admin_user_id,
             product_ids_scope=scope,
         )
+        # Товары с бейджем AGAIN остаются «непросмотренными», пока их
+        # появление не подтверждено, поэтому подтверждаем и его.
+        marked_again = self.again_views.mark_products_viewed_from_scope(
+            admin_user_id=self.admin_user_id,
+            product_ids_scope=scope,
+        )
         self.db.commit()
-        return marked
+        return {"marked": int(marked), "marked_again": int(marked_again)}
