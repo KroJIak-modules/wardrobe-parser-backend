@@ -6,12 +6,13 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
+import requests
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from app.schemas.admin_payment import PaymentCreate, normalize_phone
 from app.services.admin_payment_service import PaymentError, PaymentService
-from app.services.antilopay_client import ProviderError, verify_callback
+from app.services.antilopay_client import AntilopayClient, ProviderError, verify_callback
 from app.core.config import settings
 
 
@@ -269,3 +270,58 @@ def test_mismatch_during_creating_does_not_disrupt_create():
     with pytest.raises(PaymentError):
         service.callback(data)
     assert p.status == "CREATING"
+
+
+def _prepared_client_settings(monkeypatch):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    der = key.private_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    monkeypatch.setattr(settings, "antilopay_secret_id", "sid")
+    monkeypatch.setattr(settings, "antilopay_secret_key", base64.b64encode(der).decode())
+    monkeypatch.setattr(settings, "antilopay_project_id", "pid")
+
+
+class _Response:
+    def raise_for_status(self):
+        pass
+
+    def json(self, parse_float=None):
+        return {"code": 0, "order_id": "AS-1"}
+
+
+def test_safe_provider_request_is_repeated_after_a_broken_connection(monkeypatch):
+    _prepared_client_settings(monkeypatch)
+    calls = []
+
+    def fake_post(url, data=None, headers=None, timeout=None):
+        calls.append(url)
+        if len(calls) == 1:
+            raise requests.exceptions.ReadTimeout("connection reset")
+        return _Response()
+
+    monkeypatch.setattr("app.services.antilopay_client.requests.post", fake_post)
+    monkeypatch.setattr("app.services.antilopay_client.time.sleep", lambda seconds: None)
+
+    result = AntilopayClient().post("payment/check", {"order_id": "AS-1"})
+    assert result["code"] == 0
+    assert len(calls) == 2
+
+
+def test_payment_creation_is_not_repeated_after_a_broken_connection(monkeypatch):
+    # Повтор создания может дать дубль платежа, поэтому он запрещён.
+    _prepared_client_settings(monkeypatch)
+    calls = []
+
+    def fake_post(url, data=None, headers=None, timeout=None):
+        calls.append(url)
+        raise requests.exceptions.ReadTimeout("connection reset")
+
+    monkeypatch.setattr("app.services.antilopay_client.requests.post", fake_post)
+    monkeypatch.setattr("app.services.antilopay_client.time.sleep", lambda seconds: None)
+
+    with pytest.raises(ProviderError):
+        AntilopayClient().post("payment/create", {"order_id": "AS-1"})
+    assert len(calls) == 1

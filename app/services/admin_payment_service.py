@@ -1,3 +1,4 @@
+import logging
 import secrets
 from decimal import Decimal, InvalidOperation
 
@@ -5,6 +6,8 @@ from app.core.config import settings
 from app.models.admin_payment import AdminPayment
 from app.repositories.admin_payment import PaymentRepository
 from app.services.antilopay_client import AntilopayClient, ProviderError
+
+LOGGER = logging.getLogger(__name__)
 
 
 class PaymentError(Exception):
@@ -142,6 +145,14 @@ class PaymentService:
             self.db.commit()
             raise PaymentError("Результат создания неизвестен; выполните refresh", 503)
         except ProviderError as exc:
+            # Причина сбоя обязана попасть в лог: без неё инцидент с
+            # созданием ссылки невозможно было разобрать.
+            LOGGER.error(
+                "Создание платежа id=%s, номер %s прервано: %s",
+                payment_id,
+                payment.order_number,
+                exc,
+            )
             payment.status = "CREATE_UNKNOWN"
             self.db.commit()
             raise PaymentError(f"Результат создания неизвестен; id={payment_id}, выполните refresh", 503) from exc
