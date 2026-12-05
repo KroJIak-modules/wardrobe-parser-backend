@@ -9,6 +9,8 @@ def normalize_sync_error_code(error_message: str | None, error_code: str | None 
         return None
     if "backend_restarted" in text:
         return "backend_restarted"
+    if code in {"source_password_required"} or "storefront_password_gate" in text:
+        return "source_password_required"
     if code in {"canceled", "cancelled"} or "canceled" in text or "cancelled" in text:
         return "canceled"
     if (
@@ -71,6 +73,8 @@ def humanize_sync_error(error_message: str | None, error_code: str | None = None
         return None
     if code == "backend_restarted":
         return "Синхронизация прервалась из-за перезапуска сервера."
+    if code == "source_password_required":
+        return "Витрина источника закрыта паролем: товары этого источника не обновлялись."
     if code == "service_unavailable":
         return "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже."
     if code == "service_timeout":

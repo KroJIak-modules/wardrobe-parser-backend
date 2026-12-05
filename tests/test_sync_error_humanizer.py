@@ -319,6 +319,71 @@ def test_completed_job_exposes_source_product_issues_as_warnings() -> None:
         db.close()
 
 
+def test_skipped_source_is_reported_as_warning_not_failure() -> None:
+    """Источник под паролем — предупреждение: задание не должно падать из-за него."""
+    db = SessionLocal()
+    source_key = f"sync-skipped-{uuid4().hex[:10]}.example"
+    job_id: int | None = None
+    source_id: int | None = None
+    try:
+        source = Source(
+            key=source_key,
+            name=source_key,
+            base_url=f"https://{source_key}",
+            base_url_normalized=source_key,
+            adapter_key="demo__v1",
+            parser_config={"mode": "auto"},
+        )
+        db.add(source)
+        db.flush()
+        source_id = int(source.id)
+        job = SyncJob(
+            trigger_kind="manual",
+            status="completed",
+            total_sources=1,
+            processed_sources=1,
+            products_seen=0,
+            products_applied=0,
+        )
+        db.add(job)
+        db.flush()
+        job_id = int(job.id)
+        db.add(
+            SyncJobSourceRun(
+                sync_job_id=job_id,
+                source_id=source_id,
+                status="skipped",
+                error_code="source_password_required",
+                error_message="storefront_password_gate:storefront_password_gate",
+            )
+        )
+        db.commit()
+
+        payload = SyncJobService(db).serialize_job(job_id)
+
+        assert payload["status"] == "completed"
+        assert payload["source_issues"] == [
+            {
+                "source_id": str(source_id),
+                "source_name": source_key,
+                "kind": "source_password_required",
+                "title": "Витрина источника закрыта паролем: товары этого источника не обновлялись.",
+                "affected_products": 0,
+                "reasons": [],
+            }
+        ]
+    finally:
+        if job_id is not None:
+            db.query(SyncJobSourceRun).filter(SyncJobSourceRun.sync_job_id == job_id).delete(synchronize_session=False)
+            db.query(SyncJob).filter(SyncJob.id == job_id).delete(synchronize_session=False)
+        if source_id is not None:
+            db.query(SourceSetting).filter(SourceSetting.source_id == source_id).delete(synchronize_session=False)
+            db.query(SourceSyncState).filter(SourceSyncState.source_id == source_id).delete(synchronize_session=False)
+            db.query(Source).filter(Source.id == source_id).delete(synchronize_session=False)
+        db.commit()
+        db.close()
+
+
 def test_running_job_exposes_current_source_name() -> None:
     db = SessionLocal()
     source_key = f"sync-running-{uuid4().hex[:10]}.example"

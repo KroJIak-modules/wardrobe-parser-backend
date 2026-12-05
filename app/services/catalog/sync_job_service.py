@@ -182,7 +182,11 @@ class SyncJobService:
                 getattr(source_run, "error_code", None),
             )
             is_source_failure = source_status == "failed"
-            if not issue_counts and not is_source_failure:
+            # Пропущенный источник (например, витрина под паролем) — это
+            # предупреждение: он не роняет синхронизацию, но о нём нужно
+            # сказать администратору.
+            is_source_warning = source_status == "skipped"
+            if not issue_counts and not is_source_failure and not is_source_warning:
                 continue
 
             warning_products += sum(issue_counts.values())
@@ -198,7 +202,7 @@ class SyncJobService:
                     "kind": error_code or ("source_failed" if is_source_failure else "product_validation"),
                     "title": (
                         error_message
-                        if is_source_failure
+                        if (is_source_failure or is_source_warning)
                         else "Часть товаров сохранена как недоступная: в данных не хватает обязательной информации."
                     ),
                     "affected_products": sum(issue_counts.values()),
@@ -473,6 +477,11 @@ class SyncJobService:
         elif normalized_source_state_status is not None:
             source_run.error_message = None
             source_run.error_code = None
+        elif source_status == "skipped":
+            # Источник пропущен (витрина под паролем): причина нужна
+            # администратору, но это не ошибка синхронизации.
+            source_run.error_code = normalize_sync_error_code(error_message, error_code)
+            source_run.error_message = humanize_sync_error(error_message, source_run.error_code)
 
         sync_state = source_repo.ensure_sync_state(source)
         sync_state.last_sync_at = now
@@ -490,6 +499,39 @@ class SyncJobService:
         if job is not None:
             job.processed_sources = int(job.processed_sources or 0) + 1
         db.flush()
+
+    @classmethod
+    def _request_service(cls, url: str, *, params: dict | None = None) -> dict:
+        """Забрать JSON у сервиса синхронизации с повтором при обрыве связи.
+
+        События задания могут весить мегабайты, поэтому соединение иногда
+        рвётся на середине ответа. Раньше такой обрыв срывал всю
+        синхронизацию: повторяем запрос, пока он не пройдёт.
+        """
+        last_error: Exception | None = None
+        for attempt in range(4):
+            try:
+                response = requests.get(url, params=params, timeout=(5, 60))
+                response.raise_for_status()
+                payload = response.json()
+                return payload if isinstance(payload, dict) else {}
+            except requests.exceptions.HTTPError as exc:
+                # Сервис потерял задание (например, после перезапуска) —
+                # повтор не поможет.
+                raise exc
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
+                last_error = exc
+                time.sleep(min(2.0 * (attempt + 1), 8.0))
+        raise last_error if last_error else RuntimeError("service request failed")
+
+    @staticmethod
+    def _is_service_job_lost(exc: Exception) -> bool:
+        """Сервис больше не знает про задание — он перезапустился."""
+        return (
+            isinstance(exc, requests.exceptions.HTTPError)
+            and exc.response is not None
+            and int(exc.response.status_code) == 404
+        )
 
     @classmethod
     def _poll_service_job(cls, backend_job_id: int, service_job_id: str) -> None:
@@ -513,19 +555,12 @@ class SyncJobService:
             final_status = "completed"
             error_message: str | None = None
             while True:
-                status_res = requests.get(cls._service_url(f"/jobs/{service_job_id}"), timeout=(5, 30))
-                status_res.raise_for_status()
-                raw_status_payload = status_res.json()
-                status_payload = raw_status_payload if isinstance(raw_status_payload, dict) else {}
+                status_payload = cls._request_service(cls._service_url(f"/jobs/{service_job_id}"))
 
-                events_res = requests.get(
+                events_payload = cls._request_service(
                     cls._service_url(f"/jobs/{service_job_id}/events"),
                     params={"cursor": cursor, "limit": 500},
-                    timeout=(5, 30),
                 )
-                events_res.raise_for_status()
-                raw_events_payload = events_res.json()
-                events_payload = raw_events_payload if isinstance(raw_events_payload, dict) else {}
                 items = events_payload.get("items") if isinstance(events_payload.get("items"), list) else []
                 next_cursor = int(events_payload.get("next_cursor") or cursor)
 
@@ -610,14 +645,23 @@ class SyncJobService:
             db.commit()
         except Exception as exc:
             db.rollback()
-            LOGGER.exception("Backend sync job %s failed", backend_job_id)
             job = CatalogSyncRepository(db).get_job(backend_job_id)
+            job_lost = cls._is_service_job_lost(exc)
+            if not job_lost:
+                LOGGER.exception("Backend sync job %s failed", backend_job_id)
             if job is not None:
                 job.status = "failed"
                 job.finished_at = cls._utcnow()
-                job.error_message = humanize_sync_error(str(exc), exc.__class__.__name__)
-                job.current_stage_code = "failed"
-                job.current_stage_label = "Синхронизация остановлена из-за ошибки"
+                if job_lost:
+                    # Сервис перезапустился и потерял задание: это не ошибка
+                    # наших данных, сообщаем прямо.
+                    job.error_message = "Сервис синхронизации перезапустился, запуск прерван."
+                    job.current_stage_code = "service_restarted"
+                    job.current_stage_label = "Синхронизация прервана перезапуском сервиса"
+                else:
+                    job.error_message = humanize_sync_error(str(exc), exc.__class__.__name__)
+                    job.current_stage_code = "failed"
+                    job.current_stage_label = "Синхронизация остановлена из-за ошибки"
                 job.current_stage_detail = job.error_message
                 job.current_stage_updated_at = cls._utcnow()
                 db.commit()
