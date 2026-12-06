@@ -211,6 +211,14 @@ class SyncJobService:
             )
         return warning_products, issues
 
+    def _failed_source_count(self, job_id: int) -> int:
+        """Сколько источников в запуске не обновилось."""
+        count = 0
+        for source_run in self.sync_repo.list_source_runs(sync_job_id=job_id):
+            if self._normalize_source_run_status(getattr(source_run, "status", None)) == "failed":
+                count += 1
+        return count
+
     def _current_source_name(self, job_id: int) -> str | None:
         for source_run in self.sync_repo.list_source_runs(sync_job_id=job_id):
             if self._normalize_source_run_status(getattr(source_run, "status", None)) != "running":
@@ -636,7 +644,12 @@ class SyncJobService:
                     job.current_stage_detail = "Обработка источников остановлена"
                 else:
                     job.current_stage_label = "Синхронизация завершена"
-                    job.current_stage_detail = "Все выбранные источники обработаны"
+                    failed_source_count = self._failed_source_count(backend_job_id)
+                    job.current_stage_detail = (
+                        f"Часть источников не обновилась ({failed_source_count}) — смотрите проблемы по источникам"
+                        if failed_source_count
+                        else "Все выбранные источники обработаны"
+                    )
                 job.current_stage_updated_at = cls._utcnow()
             DesignerCatalogSyncService(db).reconcile(sync_product_links=True, track_reappearance=True)
             # Реконсиляция меняет состав дизайнеров и счётчики по брендам —

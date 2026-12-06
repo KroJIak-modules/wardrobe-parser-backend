@@ -428,6 +428,43 @@ def test_running_job_exposes_current_source_name() -> None:
         db.close()
 
 
+def test_failed_source_count_sees_only_failed_sources() -> None:
+    """Запуск с упавшим источником должен называть его в итогах."""
+    db = SessionLocal()
+    source_key = f"sync-failed-count-{uuid4().hex[:10]}.example"
+    job_id: int | None = None
+    source_id: int | None = None
+    try:
+        source = Source(
+            key=source_key,
+            name=source_key,
+            base_url=f"https://{source_key}",
+            base_url_normalized=source_key,
+            adapter_key="demo__v1",
+            parser_config={"mode": "auto"},
+        )
+        db.add(source)
+        db.flush()
+        source_id = int(source.id)
+        job = SyncJob(trigger_kind="manual", status="completed", total_sources=2)
+        db.add(job)
+        db.flush()
+        job_id = int(job.id)
+        db.add(SyncJobSourceRun(sync_job_id=job_id, source_id=source_id, status="failed"))
+        db.add(SyncJobSourceRun(sync_job_id=job_id, source_id=source_id, status="completed"))
+        db.commit()
+
+        assert SyncJobService(db)._failed_source_count(job_id) == 1
+    finally:
+        if job_id is not None:
+            db.query(SyncJobSourceRun).filter(SyncJobSourceRun.sync_job_id == job_id).delete(synchronize_session=False)
+            db.query(SyncJob).filter(SyncJob.id == job_id).delete(synchronize_session=False)
+        if source_id is not None:
+            db.query(Source).filter(Source.id == source_id).delete(synchronize_session=False)
+        db.commit()
+        db.close()
+
+
 def test_job_serialization_exposes_persisted_activity() -> None:
     db = SessionLocal()
     job_id: int | None = None
