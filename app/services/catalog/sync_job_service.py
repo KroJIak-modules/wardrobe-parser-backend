@@ -211,11 +211,12 @@ class SyncJobService:
             )
         return warning_products, issues
 
-    def _failed_source_count(self, job_id: int) -> int:
+    @classmethod
+    def _failed_source_count(cls, db, job_id: int) -> int:
         """Сколько источников в запуске не обновилось."""
         count = 0
-        for source_run in self.sync_repo.list_source_runs(sync_job_id=job_id):
-            if self._normalize_source_run_status(getattr(source_run, "status", None)) == "failed":
+        for source_run in CatalogSyncRepository(db).list_source_runs(sync_job_id=job_id):
+            if cls._normalize_source_run_status(getattr(source_run, "status", None)) == "failed":
                 count += 1
         return count
 
@@ -644,7 +645,7 @@ class SyncJobService:
                     job.current_stage_detail = "Обработка источников остановлена"
                 else:
                     job.current_stage_label = "Синхронизация завершена"
-                    failed_source_count = self._failed_source_count(backend_job_id)
+                    failed_source_count = cls._failed_source_count(db, backend_job_id)
                     job.current_stage_detail = (
                         f"Часть источников не обновилась ({failed_source_count}) — смотрите проблемы по источникам"
                         if failed_source_count
@@ -709,7 +710,13 @@ class SyncJobService:
         }
         if not stage_payload["label"]:
             stage_payload = self._fallback_stage_payload(job)
-        if current_source_name and stage_payload["code"] in {"source_done", "source_failed", "completed", "failed"}:
+        # Пока задание идёт, показываем текущий источник. Для завершённого
+        # задания важнее итог: какие источники не обновились.
+        if (
+            current_source_name
+            and job_status in {"queued", "running"}
+            and stage_payload["code"] in {"source_done", "source_failed", "completed", "failed"}
+        ):
             stage_payload = {
                 "code": "source_active",
                 "label": "Обрабатываем товары текущего источника",

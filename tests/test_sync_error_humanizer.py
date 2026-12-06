@@ -454,7 +454,7 @@ def test_failed_source_count_sees_only_failed_sources() -> None:
         db.add(SyncJobSourceRun(sync_job_id=job_id, source_id=source_id, status="completed"))
         db.commit()
 
-        assert SyncJobService(db)._failed_source_count(job_id) == 1
+        assert SyncJobService._failed_source_count(db, job_id) == 1
     finally:
         if job_id is not None:
             db.query(SyncJobSourceRun).filter(SyncJobSourceRun.sync_job_id == job_id).delete(synchronize_session=False)
