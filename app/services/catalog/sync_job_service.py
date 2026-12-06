@@ -486,7 +486,7 @@ class SyncJobService:
         elif normalized_source_state_status is not None:
             source_run.error_message = None
             source_run.error_code = None
-        elif source_status == "skipped":
+        elif status_value == "skipped":
             # Источник пропущен (витрина под паролем): причина нужна
             # администратору, но это не ошибка синхронизации.
             source_run.error_code = normalize_sync_error_code(error_message, error_code)
