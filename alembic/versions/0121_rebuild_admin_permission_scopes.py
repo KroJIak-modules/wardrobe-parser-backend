@@ -55,6 +55,8 @@ _LEGACY_TO_NEW: dict[str, tuple[str, ...]] = {
 
 # Права, которые пережили переезд без изменений.
 _KEPT_PERMISSIONS = (
+    "control.showcase.read",
+    "control.showcase.edit",
     "control.sources.read",
     "control.sources.edit",
     "control.sync.read",
