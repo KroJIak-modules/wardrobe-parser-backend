@@ -24,7 +24,7 @@ def test_settings_transfer_roundtrip_restores_roles_without_exporting_admin_user
             {
                 "name": role_name,
                 "description": f"Description {marker}",
-                "permissions": ["control.settings.read", "control.sources.edit", "control.settings.read"],
+                "permissions": ["control.settings_transfer.read", "control.sources.edit", "control.settings_transfer.read"],
             },
         ]
         payload = original_payload.__class__.model_validate(payload_data)
@@ -35,7 +35,7 @@ def test_settings_transfer_roundtrip_restores_roles_without_exporting_admin_user
         exported = SettingsTransferService(db).export_payload()
         imported_role = next(item for item in exported.roles if item.name == role_name)
         assert imported_role.description == f"Description {marker}"
-        assert imported_role.permissions == ["control.settings.read", "control.sources.edit"]
+        assert imported_role.permissions == ["control.settings_transfer.read", "control.sources.edit"]
     finally:
         SettingsTransferService(db).import_payload(restore_payload)
         db.query(AdminRole).filter(AdminRole.name == role_name).delete(synchronize_session=False)

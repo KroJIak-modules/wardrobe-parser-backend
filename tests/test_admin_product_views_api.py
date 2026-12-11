@@ -78,7 +78,7 @@ def _create_readonly_admin(db, marker: str) -> tuple[str, str, int]:
     accounts = AdminAccountsService(db)
     role = accounts.create_role(AdminRoleCreateRequest(
         name=f"product-views-role-{marker}",
-        permissions=["control.products.read"],
+        permissions=["control.showcase.read"],
     ))
     login = f"product-views-{marker}"
     accounts.create_user(AdminUserCreateRequest(

@@ -30,7 +30,7 @@ from app.services.settings.filter_weight_rule_service import FilterWeightRuleSer
 from app.services.settings.pricing_service import PricingSettingsService
 from app.services.settings.settings_transfer_service import SettingsTransferService
 from app.services.settings.weight_rule_service import WeightRuleService
-from app.services.auth.admin_auth_service import require_any_permission, require_permission
+from app.services.auth.admin_auth_service import require_permission
 from app.services.catalog.site_catalog_sort_price_service import SiteCatalogSortPriceService
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -50,7 +50,7 @@ def update_pricing_settings(payload: PricingSettingsUpdateRequest, db: Session =
 @router.get(
     "/admin-ui",
     response_model=AdminUiSettingsResponse,
-    dependencies=[Depends(require_any_permission("control.sync.read", "control.settings.read"))],
+    dependencies=[Depends(require_permission("control.sync.read"))],
 )
 def get_admin_ui_settings(db: Session = Depends(get_db)):
     return PricingSettingsService(db).get_admin_ui_settings()
@@ -59,7 +59,7 @@ def get_admin_ui_settings(db: Session = Depends(get_db)):
 @router.patch(
     "/admin-ui",
     response_model=AdminUiSettingsResponse,
-    dependencies=[Depends(require_any_permission("control.sync.edit", "control.settings.edit"))],
+    dependencies=[Depends(require_permission("control.sync.edit"))],
 )
 def update_admin_ui_settings(payload: AdminUiSettingsUpdateRequest, db: Session = Depends(get_db)):
     return PricingSettingsService(db).update_admin_ui_settings(payload)
@@ -149,7 +149,7 @@ def remove_weight_rule_keyword(rule_id: int, keyword: str, db: Session = Depends
 @router.get(
     "/export",
     response_model=SettingsTransferPayload,
-    dependencies=[Depends(require_any_permission("control.settings_transfer.read", "control.settings.read"))],
+    dependencies=[Depends(require_permission("control.settings_transfer.read"))],
 )
 def export_settings(db: Session = Depends(get_db)):
     return SettingsTransferService(db).export_payload()
@@ -158,7 +158,7 @@ def export_settings(db: Session = Depends(get_db)):
 @router.post(
     "/import",
     response_model=SettingsTransferResponse,
-    dependencies=[Depends(require_any_permission("control.settings_transfer.edit", "control.settings.edit"))],
+    dependencies=[Depends(require_permission("control.settings_transfer.edit"))],
 )
 def import_settings(payload: SettingsTransferPayload, db: Session = Depends(get_db)):
     response = SettingsTransferService(db).import_payload(payload)
@@ -169,7 +169,7 @@ def import_settings(payload: SettingsTransferPayload, db: Session = Depends(get_
 @router.post(
     "/reset",
     response_model=SettingsTransferResponse,
-    dependencies=[Depends(require_any_permission("control.settings_transfer.edit", "control.settings.edit"))],
+    dependencies=[Depends(require_permission("control.settings_transfer.edit"))],
 )
 def reset_settings(db: Session = Depends(get_db)):
     response = SettingsTransferService(db).reset_all()

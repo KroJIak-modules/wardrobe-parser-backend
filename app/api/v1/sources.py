@@ -234,7 +234,7 @@ def patch_sync_enabled(source_key: str, payload: SyncEnabledPatch, db: Session =
 
 @router.delete(
     "/sources/{source_key}/products",
-    dependencies=[Depends(require_permission("control.sources.edit")), Depends(require_permission("control.products.edit"))],
+    dependencies=[Depends(require_permission("control.sources.edit")), Depends(require_permission("control.showcase.edit"))],
 )
 def delete_source_products(source_key: str, db: Session = Depends(get_db)) -> dict:
     source = CatalogSourceRepository(db).get_by_key(source_key)

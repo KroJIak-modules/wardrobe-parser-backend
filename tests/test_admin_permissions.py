@@ -23,27 +23,50 @@ def _context(*permissions: str, is_superuser: bool = False) -> AdminAuthContext:
 def test_permission_catalog_contains_new_admin_scopes() -> None:
     scope_keys = {scope.key for scope in PERMISSION_SCOPES}
     assert {
+        "control.showcase",
+        "control.sources",
+        "control.sync",
+        "control.dedup",
+        "control.categories",
+        "control.designers",
+        "control.pricing",
+        "control.weight",
         "control.payments",
         "control.content",
-        "control.sync",
-        "control.settings_transfer",
         "control.site_access",
+        "control.settings_transfer",
     } <= scope_keys
     assert "accounts" not in scope_keys
+    # Дубликатов больше нет: права «Витрина и товары» и «Контент» разные,
+    # а «Системные настройки» как слепок убраны.
+    assert "showcase" not in scope_keys
+    assert "control.products" not in scope_keys
+    assert "control.settings" not in scope_keys
     assert "control.payments.edit" in ALL_PERMISSION_KEYS
     assert "control.settings_transfer.read" in ALL_PERMISSION_KEYS
 
 
 def test_require_any_permission_accepts_legacy_or_new_scope() -> None:
-    dependency = require_any_permission("control.payments.read", "control.settings.read")
+    dependency = require_any_permission("control.payments.read", "control.content.read")
 
     assert dependency(_context("control.payments.read")).user.login == "tester"
-    assert dependency(_context("control.settings.read")).user.login == "tester"
+    assert dependency(_context("control.content.read")).user.login == "tester"
     assert dependency(_context(is_superuser=True)).user.login == "tester"
 
     with pytest.raises(HTTPException) as exc_info:
         dependency(_context("control.pricing.read"))
     assert exc_info.value.status_code == 403
+
+
+def test_edit_permission_is_not_granted_without_read() -> None:
+    # «Редактирование» без «Просмотра» бессмысленно и не выдаётся.
+    from app.services.auth.permissions import drop_edits_without_read
+
+    assert drop_edits_without_read(["control.showcase.edit"]) == []
+    assert drop_edits_without_read(["control.dedup.read", "control.dedup.edit"]) == [
+        "control.dedup.read",
+        "control.dedup.edit",
+    ]
 
 
 class _DummyLimiter:

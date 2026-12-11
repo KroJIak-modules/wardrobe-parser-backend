@@ -18,7 +18,7 @@ from app.schemas.auth import (
     AdminUserUpdateRequest,
 )
 from app.services.auth.passwords import hash_password, verify_password
-from app.services.auth.permissions import normalize_permission_list
+from app.services.auth.permissions import drop_edits_without_read, normalize_permission_list
 
 
 class AdminAccountsValidationError(ValueError):
@@ -120,7 +120,7 @@ class AdminAccountsService:
         entity = self.roles.create(
             name=name,
             description=(payload.description or None),
-            permissions=normalize_permission_list(payload.permissions),
+            permissions=drop_edits_without_read(payload.permissions),
         )
         try:
             self.db.commit()
@@ -142,7 +142,7 @@ class AdminAccountsService:
             raise AdminAccountsValidationError("Роль с таким названием уже существует")
         role.name = name
         role.description = payload.description or None
-        role.permissions = normalize_permission_list(payload.permissions)
+        role.permissions = drop_edits_without_read(payload.permissions)
         try:
             self.db.commit()
         except IntegrityError as exc:

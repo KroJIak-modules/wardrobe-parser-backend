@@ -390,7 +390,7 @@ def admin_products_table(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     filters: dict = Depends(_admin_product_filter_params),
-    admin: AdminAuthContext = Depends(require_permission("control.products.read")),
+    admin: AdminAuthContext = Depends(require_permission("control.showcase.read")),
     db: Session = Depends(get_db),
 ) -> dict:
     payload = ProductQueryService(db).list_admin_table_products(
@@ -404,7 +404,7 @@ def admin_products_table(
 @router.get("/admin/products/table/facets")
 def admin_products_table_facets(
     filters: dict = Depends(_admin_product_filter_params),
-    admin: AdminAuthContext = Depends(require_permission("control.products.read")),
+    admin: AdminAuthContext = Depends(require_permission("control.showcase.read")),
     db: Session = Depends(get_db),
 ) -> dict:
     return ProductQueryService(db).admin_table_facets(
@@ -416,7 +416,7 @@ def admin_products_table_facets(
 @router.post("/admin/products/mark-all-viewed")
 def mark_all_admin_products_viewed(
     filters: dict = Depends(_admin_product_filter_params),
-    admin: AdminAuthContext = Depends(require_permission("control.products.read")),
+    admin: AdminAuthContext = Depends(require_permission("control.showcase.read")),
     db: Session = Depends(get_db),
 ) -> dict:
     result = AdminProductViewService(db, admin.user_id).mark_all_products_viewed(**filters)
@@ -442,7 +442,7 @@ def get_product(product_id: int, db: Session = Depends(get_db)) -> dict:
     return payload
 
 
-@router.get("/admin/products/{product_id}", dependencies=[Depends(require_permission("control.products.read"))])
+@router.get("/admin/products/{product_id}", dependencies=[Depends(require_permission("control.showcase.read"))])
 def get_admin_product(product_id: int, db: Session = Depends(get_db)) -> dict:
     return _get_admin_mutation_payload_or_404(db, product_id)
 
@@ -450,7 +450,7 @@ def get_admin_product(product_id: int, db: Session = Depends(get_db)) -> dict:
 @router.post("/admin/products/{product_id}/view")
 def mark_admin_product_viewed(
     product_id: int,
-    admin: AdminAuthContext = Depends(require_permission("control.products.read")),
+    admin: AdminAuthContext = Depends(require_permission("control.showcase.read")),
     db: Session = Depends(get_db),
 ) -> dict:
     AdminProductViewService(db, admin.user_id).mark_products_viewed([product_id])
@@ -460,14 +460,14 @@ def mark_admin_product_viewed(
 @router.post("/admin/products/{product_id}/again-view")
 def mark_admin_product_again_viewed(
     product_id: int,
-    admin: AdminAuthContext = Depends(require_permission("control.products.read")),
+    admin: AdminAuthContext = Depends(require_permission("control.showcase.read")),
     db: Session = Depends(get_db),
 ) -> dict:
     AdminAgainViewService(db, admin.user_id).mark_product_viewed(product_id)
     return {"ok": True, "product_id": int(product_id)}
 
 
-@router.patch("/products/{product_id}", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.patch("/products/{product_id}", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def patch_product(product_id: int, payload: ProductPatchRequest, db: Session = Depends(get_db)) -> dict:
     ProductWriteService(db).update_product(
         product_id=product_id,
@@ -477,7 +477,7 @@ def patch_product(product_id: int, payload: ProductPatchRequest, db: Session = D
     return _get_admin_mutation_payload_or_404(db, product_id)
 
 
-@router.patch("/admin/products/bulk", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.patch("/admin/products/bulk", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def patch_products_bulk(payload: ProductBulkPatchRequest, db: Session = Depends(get_db)) -> dict:
     updated_ids = ProductWriteService(db).bulk_update_products(
         product_ids=[int(product_id) for product_id in payload.product_ids],
@@ -487,7 +487,7 @@ def patch_products_bulk(payload: ProductBulkPatchRequest, db: Session = Depends(
     return {"ok": True, "updated_product_ids": updated_ids}
 
 
-@router.post("/products/manual", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.post("/products/manual", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def create_manual_product(payload: ManualProductRequest, db: Session = Depends(get_db)) -> dict:
     if payload.bind_source_url:
         service_item = _probe_service_product(payload.bind_source_url)
@@ -504,35 +504,35 @@ def create_manual_product(payload: ManualProductRequest, db: Session = Depends(g
     return {"ok": True, "id": product_id}
 
 
-@router.patch("/products/manual/{product_id}", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.patch("/products/manual/{product_id}", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def update_manual_product(product_id: int, payload: ManualProductPatchRequest, db: Session = Depends(get_db)) -> dict:
     ProductWriteService(db).update_manual_product(product_id=product_id, payload=payload.model_dump(exclude_unset=True))
     db.commit()
     return {"ok": True, "id": product_id}
 
 
-@router.patch("/products/{product_id}/variants", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.patch("/products/{product_id}/variants", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def update_product_variants(product_id: int, payload: ManualVariantsPatchRequest, db: Session = Depends(get_db)) -> dict:
     ProductWriteService(db).update_manual_variants(product_id=product_id, variants=payload.variants)
     db.commit()
     return {"ok": True, "product": _get_admin_mutation_payload_or_404(db, product_id)}
 
 
-@router.delete("/products/manual/{product_id}", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.delete("/products/manual/{product_id}", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def delete_manual_product(product_id: int, db: Session = Depends(get_db)) -> dict:
     ProductWriteService(db).delete_manual_product(product_id=product_id)
     db.commit()
     return {"ok": True}
 
 
-@router.post("/products/upload-image", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.post("/products/upload-image", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def upload_product_image(file: UploadFile = File(...), db: Session = Depends(get_db)) -> dict:
     asset = MediaAssetService(db).save_upload(scope="products", upload=file)
     db.commit()
     return {"ok": True, "image_asset_id": int(asset.id)}
 
 
-@router.post("/products/upload-image-by-url", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.post("/products/upload-image-by-url", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def upload_product_image_by_url(payload: ProductUrlRequest, db: Session = Depends(get_db)) -> dict:
     asset = MediaAssetService(db).save_from_url(scope="products", url=payload.url)
     db.commit()
@@ -547,17 +547,17 @@ def get_product_image(image_id: int, db: Session = Depends(get_db)) -> FileRespo
     return FileResponse(MediaAssetService(db).resolve_file_path(asset), media_type=asset.mime_type)
 
 
-@router.post("/products/preview-by-url", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.post("/products/preview-by-url", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def preview_product_by_url(payload: ProductUrlRequest) -> dict:
     return _preview_payload_from_service_item(_probe_service_product(payload.url))
 
 
-@router.post("/products/probe-by-url", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.post("/products/probe-by-url", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def probe_product_by_url(payload: ProductUrlRequest) -> dict:
     return _preview_payload_from_service_item(_probe_service_product(payload.url))
 
 
-@router.post("/products/add-by-url", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.post("/products/add-by-url", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def add_product_by_url(payload: ProductUrlRequest, db: Session = Depends(get_db)) -> dict:
     service_item = _probe_service_product(payload.url)
     source_id = _resolve_source_id(db, payload.url)
@@ -567,7 +567,7 @@ def add_product_by_url(payload: ProductUrlRequest, db: Session = Depends(get_db)
     return {"ok": True}
 
 
-@router.post("/products/{product_id}/bind-source-by-url", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.post("/products/{product_id}/bind-source-by-url", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def bind_source_by_url(product_id: int, payload: BindSourceByUrlRequest, db: Session = Depends(get_db)) -> dict:
     service_item = _probe_service_product(payload.url)
     source_id = _resolve_source_id(db, payload.url)
@@ -582,7 +582,7 @@ def bind_source_by_url(product_id: int, payload: BindSourceByUrlRequest, db: Ses
     return _get_admin_mutation_payload_or_404(db, product_id)
 
 
-@router.delete("/products/{product_id}/listings/{listing_id}", dependencies=[Depends(require_permission("control.products.edit"))])
+@router.delete("/products/{product_id}/listings/{listing_id}", dependencies=[Depends(require_permission("control.showcase.edit"))])
 def unbind_listing(product_id: int, listing_id: int, db: Session = Depends(get_db)) -> dict:
     detached_product_id = ProductWriteService(db).unbind_listing(product_id=product_id, listing_id=listing_id)
     db.commit()

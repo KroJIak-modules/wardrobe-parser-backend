@@ -29,7 +29,7 @@ class ShowcaseCustomCatalogMembershipRequest(BaseModel):
 @router.get(
     "/admin/showcase/navigation",
     response_model=ShowcaseNavigationResponse,
-    dependencies=[Depends(require_permission("showcase.read"))],
+    dependencies=[Depends(require_permission("control.showcase.read"))],
 )
 def get_admin_showcase_navigation(db: Session = Depends(get_db)) -> dict:
     return AdminShowcasePreviewService(db).navigation()
@@ -38,7 +38,7 @@ def get_admin_showcase_navigation(db: Session = Depends(get_db)) -> dict:
 @router.get(
     "/admin/showcase/catalog-experience",
     response_model=CatalogExperienceResponse,
-    dependencies=[Depends(require_permission("showcase.read"))],
+    dependencies=[Depends(require_permission("control.showcase.read"))],
 )
 def get_admin_showcase_catalog_experience(
     request: Request,
@@ -61,7 +61,7 @@ def get_admin_showcase_catalog_experience(
 
 @router.get(
     "/admin/showcase/products/{product_id}/custom-catalogs",
-    dependencies=[Depends(require_permission("showcase.read"))],
+    dependencies=[Depends(require_permission("control.showcase.read"))],
 )
 def get_admin_showcase_product_custom_catalogs(product_id: int, db: Session = Depends(get_db)) -> dict:
     items = ProductQueryService(db).list_custom_catalog_membership(product_id)
@@ -72,7 +72,7 @@ def get_admin_showcase_product_custom_catalogs(product_id: int, db: Session = De
 
 @router.patch(
     "/admin/showcase/products/{product_id}/custom-catalogs/{catalog_slug}",
-    dependencies=[Depends(require_permission("control.products.edit"))],
+    dependencies=[Depends(require_permission("control.showcase.edit"))],
 )
 def set_admin_showcase_product_custom_catalog_membership(
     product_id: int,
@@ -92,7 +92,7 @@ def set_admin_showcase_product_custom_catalog_membership(
 @router.get(
     "/admin/showcase/catalog-products",
     response_model=SiteCatalogProductsResponse,
-    dependencies=[Depends(require_permission("showcase.read"))],
+    dependencies=[Depends(require_permission("control.showcase.read"))],
 )
 def get_admin_showcase_catalog_products(
     q: str = Query(default=""),
@@ -138,7 +138,7 @@ def get_admin_showcase_catalog_products(
 @router.get(
     "/admin/showcase/designers-directory",
     response_model=ShowcaseDesignersDirectoryResponse,
-    dependencies=[Depends(require_permission("showcase.read"))],
+    dependencies=[Depends(require_permission("control.showcase.read"))],
 )
 def get_admin_showcase_designers_directory(db: Session = Depends(get_db)) -> dict:
     return AdminShowcasePreviewService(db).designers_directory()
