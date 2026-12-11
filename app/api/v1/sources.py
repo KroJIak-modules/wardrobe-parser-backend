@@ -184,6 +184,41 @@ def list_sources(db: Session = Depends(get_db)) -> list[dict]:
     ]
 
 
+@router.get("/pricing/sources", dependencies=[Depends(require_permission("control.pricing.read"))])
+def list_pricing_sources(db: Session = Depends(get_db)) -> list[dict]:
+    """Настройки ценообразования по источникам.
+
+    Отдельный список от /sources: право «Ценообразование — Просмотр» должно
+    показывать таблицу настроек по источникам, даже если права на источники нет.
+    """
+    registry = SourceRegistryService(db)
+    rows: list[dict] = []
+    for source in registry.list_all():
+        setting = source.setting
+        supplier = getattr(setting, "supplier", None) if setting is not None else None
+        rows.append(
+            {
+                "key": source.key,
+                "name": source.name,
+                "supplier_id": int(getattr(setting, "supplier_id", 0) or 0) or None,
+                "supplier_name": getattr(supplier, "name", None),
+                "promo_factor": float(getattr(setting, "promo_factor", 1) or 1),
+                "promo_only_no_discount": bool(getattr(setting, "promo_only_no_discount", False)),
+                "buyout_surcharge_value": (
+                    float(setting.buyout_surcharge_value)
+                    if getattr(setting, "buyout_surcharge_value", None) is not None
+                    else None
+                ),
+                "buyout_surcharge_currency": (
+                    str(setting.buyout_surcharge_currency)
+                    if getattr(setting, "buyout_surcharge_currency", None)
+                    else None
+                ),
+            }
+        )
+    return rows
+
+
 @router.patch("/sources/order", dependencies=[Depends(require_permission("control.sources.edit"))])
 def patch_sources_order(payload: SourceOrderPatch, db: Session = Depends(get_db)) -> list[dict]:
     registry = SourceRegistryService(db)
