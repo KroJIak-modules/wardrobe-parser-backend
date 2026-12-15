@@ -306,6 +306,7 @@ class AdminEditorService:
                     "source_public_product_count": public_count,
                     "designer_name": mapped_designer_name or source_name,
                     "include_in_designers": bool(True if mapping is None else getattr(mapping, "is_enabled", True)),
+                    "is_admin_touched": bool(False if mapping is None else getattr(mapping, "is_admin_touched", False)),
                 }
             )
 
@@ -542,6 +543,40 @@ class AdminEditorService:
             "source_brand": normalized_source_brand,
             "include_in_designers": bool(include_in_designers),
         }
+
+    def reset_designer_manual_state(self, *, designer_id: int) -> dict:
+        """Снимает ручное состояние брендов дизайнера.
+
+        После сброса снова действует автоматическое правило: бренд с
+        публичными товарами включён, бренд без товаров выключен. Ручное
+        выключение админом при этом не отменяется само — сбросить его
+        нужно явно.
+        """
+        designer = self.db.query(Designer).filter(Designer.id == int(designer_id)).one_or_none()
+        if designer is None:
+            raise NotFoundError("Дизайнер не найден")
+
+        mappings = (
+            self.db.query(DesignerSourceName)
+            .filter(DesignerSourceName.designer_id == int(designer.id))
+            .all()
+        )
+        if not mappings:
+            raise ValidationError("У дизайнера нет связанных брендов")
+
+        source_names = [mapping.source_name for mapping in mappings if mapping.source_name]
+        for mapping in mappings:
+            mapping.is_admin_touched = False
+
+        # Автоматическое правило пересчитывает состояние брендов: после
+        # сброса ручных флагов reconcile включает бренды с публичными
+        # товарами и выключает пустые.
+        DesignerCatalogSyncService(self.db).reconcile(sync_product_links=True)
+        ProductVisibilityService(self.db).refresh_source_brands(source_names)
+        self.db.flush()
+        self._designer_editor_state_cache = None
+        state_cache().invalidate()
+        return self.list_designer_editor_state(reconcile=False)
 
     def list_taxonomy_editor_state(self) -> dict:
         cached = state_cache().get(TAXONOMY_STATE_CACHE_KEY)

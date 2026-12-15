@@ -7,7 +7,7 @@ from uuid import uuid4
 import app.api.v1.auth as auth_module
 from app.core.database import SessionLocal
 from app.main import app
-from app.models import Designer, DesignerSourceName, Product, ProductListing, ProductListingImage, ProductListingMember, Source, SourceSetting
+from app.models import CatalogPresenceState, Designer, DesignerSourceName, Product, ProductListing, ProductListingImage, ProductListingMember, Source, SourceSetting
 from app.services.catalog.admin_editor_service import AdminEditorService
 from app.services.catalog.designer_catalog_sync_service import DesignerCatalogSyncService
 from app.services.catalog.product_visibility_service import ProductVisibilityService
@@ -439,6 +439,121 @@ def test_product_write_manual_visibility_is_preserved_across_brand_toggle() -> N
 
         ProductWriteService(db).update_product(product_id=int(product.id), payload={"visibility_status": "visible"})
         assert db.query(Product).filter(Product.id == int(product.id)).one().visibility_status == "visible"
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_manually_disabled_designer_stays_disabled_when_products_return() -> None:
+    """Ручное выключение админом главнее автоматического правила.
+
+    Бренд выключили вручную, товары закончились и снова появились: бренд
+    обязан остаться выключенным, а AGAIN у него появляться не должен.
+    """
+    db = SessionLocal()
+    try:
+        source = _create_source(db, key="source-manual-disable")
+        brand = "ZZ TEST Manual Disable"
+        _, listing = _create_sync_product(db, source=source, brand=brand, suffix="manual-disable")
+        sync = DesignerCatalogSyncService(db)
+
+        sync.reconcile(sync_product_links=True, track_reappearance=True)
+        mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).one()
+        assert mapping.is_enabled is True
+        assert mapping.is_admin_touched is False
+
+        AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=False)
+        db.flush()
+        assert mapping.is_enabled is False
+        assert mapping.is_admin_touched is True
+
+        # Товары закончились: правило «0 товаров — выключить» и так сработало.
+        listing.orderability_status = "unavailable"
+        sync.reconcile(sync_product_links=True, track_reappearance=True)
+        assert mapping.is_enabled is False
+
+        # Товары снова появились: ручное выключение всё ещё главнее.
+        listing.orderability_status = "orderable"
+        sync.reconcile(sync_product_links=True, track_reappearance=True)
+        assert mapping.is_enabled is False
+        assert mapping.is_admin_touched is True
+
+        presence = (
+            db.query(CatalogPresenceState)
+            .filter(
+                CatalogPresenceState.entity_kind == "brand",
+                CatalogPresenceState.entity_key == brand,
+            )
+            .one_or_none()
+        )
+        assert presence is None or presence.last_reappeared_at is None
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_auto_disabled_designer_returns_with_again_badge() -> None:
+    """Бренд без ручных правок возвращается сам и получает AGAIN."""
+    db = SessionLocal()
+    try:
+        source = _create_source(db, key="source-auto-return")
+        brand = "ZZ TEST Auto Return"
+        _, listing = _create_sync_product(db, source=source, brand=brand, suffix="auto-return")
+        sync = DesignerCatalogSyncService(db)
+
+        sync.reconcile(sync_product_links=True, track_reappearance=True)
+        mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).one()
+        assert mapping.is_enabled is True
+
+        listing.orderability_status = "unavailable"
+        sync.reconcile(sync_product_links=True, track_reappearance=True)
+        assert mapping.is_enabled is False
+
+        listing.orderability_status = "orderable"
+        sync.reconcile(sync_product_links=True, track_reappearance=True)
+        assert mapping.is_enabled is True
+
+        presence = (
+            db.query(CatalogPresenceState)
+            .filter(
+                CatalogPresenceState.entity_kind == "brand",
+                CatalogPresenceState.entity_key == brand,
+            )
+            .one()
+        )
+        assert presence.last_reappeared_at is not None
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_reset_designer_manual_state_returns_brand_to_automatic_rule() -> None:
+    """Сброс ручного состояния возвращает бренд под автоматическое правило."""
+    db = SessionLocal()
+    try:
+        source = _create_source(db, key="source-reset-manual")
+        brand = "ZZ TEST Reset Manual"
+        _, listing = _create_sync_product(db, source=source, brand=brand, suffix="reset-manual")
+        sync = DesignerCatalogSyncService(db)
+
+        sync.reconcile(sync_product_links=True)
+        mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).one()
+        designer = db.query(Designer).filter(Designer.name == brand).one()
+
+        AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=False)
+        db.flush()
+        assert mapping.is_enabled is False
+        assert mapping.is_admin_touched is True
+
+        # Пока бренд выключен вручную, товары не вернут его в каталог.
+        listing.orderability_status = "orderable"
+        sync.reconcile(sync_product_links=True)
+        assert mapping.is_enabled is False
+
+        AdminEditorService(db).reset_designer_manual_state(designer_id=int(designer.id))
+        db.flush()
+        assert mapping.is_admin_touched is False
+        assert mapping.is_enabled is True
     finally:
         db.rollback()
         db.close()

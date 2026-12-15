@@ -112,6 +112,17 @@ def delete_admin_designer(
     return AdminDesignerViewService(db, admin.user_id).apply_new_flags_to_editor_payload(result)
 
 
+@router.post("/admin/designers/editor/designers/{designer_id}/reset", response_model=AdminDesignerEditorPayload)
+def reset_admin_designer_manual_state(
+    designer_id: int,
+    admin: AdminAuthContext = Depends(require_permission("control.designers.edit")),
+    db: Session = Depends(get_db),
+) -> dict:
+    result = AdminEditorService(db).reset_designer_manual_state(designer_id=designer_id)
+    db.commit()
+    return AdminDesignerViewService(db, admin.user_id).apply_new_flags_to_editor_payload(result)
+
+
 @router.patch(
     "/admin/designers/editor/sources/enabled",
     response_model=AdminDesignerSourceEnabledPatch,
