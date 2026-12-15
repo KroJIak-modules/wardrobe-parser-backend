@@ -5,29 +5,51 @@ from types import SimpleNamespace
 from app.services.catalog.dedup_service_v2 import DedupServiceV2
 
 
-def test_description_and_tags_add_at_most_0075_without_double_counting():
+def test_pairs_from_different_categories_are_not_matched() -> None:
+    """Юбка и футболка в пару не попадают: раздел товара разный."""
     service = DedupServiceV2.__new__(DedupServiceV2)
-    left = {"title": "Special bomber", "source_description_text": "embroidered dragon detachable asymmetric metallic", "source_tags": ["quilted", "reversible", "oversized", "distressed", "embroidered"]}
-    right = {**left}
-    # Use different titles to avoid the 0.99 overall score ceiling.
-    left["title"] = "Special bomber jacket"
-    right["title"] = "Special bomber coat"
-    baseline, _ = service._candidate_score({"title": left["title"]}, {"title": right["title"]})
+    left = {"title": "Dragon bomber jacket", "designer_name": "Chrome Hearts", "category_group": "verh"}
+    right = {"title": "Dragon bomber jacket", "designer_name": "Chrome Hearts", "category_group": "niz"}
+
     score, reasons = service._candidate_score(left, right)
-    assert abs(score - baseline - 0.075) < 1e-9
-    assert "shared_description_words" in reasons
-    assert "shared_source_tags" in reasons
+
+    assert score == 0.0
+    assert reasons == []
 
 
-def test_evidence_excludes_title_and_service_tags():
+def test_pair_without_category_is_not_matched() -> None:
     service = DedupServiceV2.__new__(DedupServiceV2)
-    left = {"title": "Dragon bomber jacket", "source_description_text": "Dragon bomber jacket size cotton", "source_tags": ["BF26-50", "group:1", "new-arrival"]}
-    right = {**left, "title": "Dragon bomber coat"}
+    left = {"title": "Dragon bomber jacket", "designer_name": "Chrome Hearts", "category_group": "verh"}
+    right = {"title": "Dragon bomber jacket", "designer_name": "Chrome Hearts", "category_group": None}
+
     score, reasons = service._candidate_score(left, right)
-    baseline, _ = service._candidate_score({"title": left["title"]}, {"title": right["title"]})
-    assert score == baseline
-    assert "shared_description_words" not in reasons
-    assert "shared_source_tags" not in reasons
+
+    assert score == 0.0
+    assert reasons == []
+
+
+def test_same_category_allows_pair() -> None:
+    service = DedupServiceV2.__new__(DedupServiceV2)
+    left = {"title": "Dragon bomber jacket", "designer_name": "Chrome Hearts", "category_group": "verh"}
+    right = {"title": "Dragon bomber jacket", "designer_name": "Chrome Hearts", "category_group": "verh"}
+
+    score, reasons = service._candidate_score(left, right)
+
+    assert score > 0.9
+    assert "same_designer" in reasons
+
+
+def test_designer_aliases_are_respected() -> None:
+    """Варианты имени дизайнера из маппингов считаются одним дизайнером."""
+    service = DedupServiceV2.__new__(DedupServiceV2)
+    service._designer_aliases = {"chrome hearts limited": "chrome hearts"}
+    left = {"title": "Dragon bomber jacket", "source_designer_name": "Chrome Hearts Limited", "category_group": "verh"}
+    right = {"title": "Dragon bomber jacket", "designer_name": "Chrome Hearts", "category_group": "verh"}
+
+    score, reasons = service._candidate_score(left, right)
+
+    assert score > 0.9
+    assert "same_designer" in reasons
 
 
 def _product(product_id: int, *, primary_listing_id: int) -> SimpleNamespace:
@@ -231,6 +253,12 @@ class _FakeFilterAssignments:
         self.enqueued.append([int(product_id) for product_id in product_ids])
 
 
+class _FakeCategoryGroups:
+    def group_slug_by_product_ids(self, product_ids=None):
+        ids = product_ids if product_ids is not None else []
+        return {int(product_id): "verh" for product_id in ids}
+
+
 def _service() -> tuple[DedupServiceV2, _FakeProductsRepo, _FakeDecisionsRepo, _FakeFilterAssignments]:
     service = DedupServiceV2(db=SimpleNamespace(add=lambda *_: None, flush=lambda: None, delete=lambda *_: None, info={}))  # type: ignore[arg-type]
     products = _FakeProductsRepo()
@@ -240,6 +268,7 @@ def _service() -> tuple[DedupServiceV2, _FakeProductsRepo, _FakeDecisionsRepo, _
     service.decisions = decisions
     service.filter_assignments = filter_assignments
     service.site_sort_prices = SimpleNamespace(refresh_product_ids=lambda *args, **kwargs: None, enqueue_product_ids_after_commit=lambda *args: None)
+    service.category_groups = _FakeCategoryGroups()
     return service, products, decisions, filter_assignments
 
 
@@ -283,7 +312,7 @@ def test_recompute_related_candidates_restores_only_candidates_touching_target()
         SimpleNamespace(id=3),
         SimpleNamespace(id=4),
     ]
-    service._candidate_payload_from_row = lambda row: {"id": int(row.id)}
+    service._candidate_payload_from_row = lambda row, **_kwargs: {"id": int(row.id)}
     service._compute_candidate_rows_from_payloads = lambda _payloads: [
         {"left_product_id": 3, "right_product_id": 4, "score": 0.91, "reasons": ["same_title"]},
         {"left_product_id": 1, "right_product_id": 3, "score": 0.88, "reasons": ["same_designer"]},

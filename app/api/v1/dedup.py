@@ -135,14 +135,16 @@ def undo_dedup_decision(decision_id: int, db: Session = Depends(get_db)) -> dict
 def list_dedup_decisions(
     limit: int = Query(default=30, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    action: str = Query(default="", max_length=32),
+    sort: str = Query(default="new", max_length=32),
     db: Session = Depends(get_db),
 ) -> dict:
     service = DedupServiceV2(db)
     repo = service.decisions
     product_query = ProductQueryService(db)
     items: list[dict] = []
-    total = repo.count_decisions()
-    decisions = repo.list_decisions(limit=limit + 1, offset=offset)
+    total = repo.count_decisions(action=action)
+    decisions = repo.list_decisions(limit=limit + 1, offset=offset, action=action, sort=sort)
     has_more = len(decisions) > limit
     decision_rows = decisions[:limit]
     product_ids: set[int] = set()

@@ -9,35 +9,16 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import NotFoundError, ValidationError
-from app.models import Product, ProductListingGalleryImage, ProductPresentation
+from app.models import DesignerSourceName, Product, ProductListingGalleryImage, ProductPresentation
 from app.repositories.catalog_dedup import CatalogDedupRepository
 from app.repositories.catalog_products import CatalogProductRepository
 from app.services.catalog.filter_assignment_service import ProductFilterAssignmentService
+from app.services.catalog.product_category_group_service import ProductCategoryGroupService
 from app.services.catalog.site_catalog_sort_price_service import SiteCatalogSortPriceService
 
 
 class DedupServiceV2:
     _DECISION_ACTIONS = {"combine", "keep_left", "keep_right", "reject"}
-    _EVIDENCE_STOP_WORDS = frozenset("the and for with from this that made size sizes measurements measurement shoulder chest sleeve length waist returns return shipping delivery product collection model black white grey blue brown red green cotton polyester leather jacket shirt hoodie pants jeans material fabric fit small medium large inch inches sale drop new arrival group mens womens men women unisex".split())
-    _EVIDENCE_TOKEN_RE = re.compile(r"[^\W\d_]{3,}", re.UNICODE)
-
-    @classmethod
-    def _evidence_words(cls, text: str | None) -> set[str]:
-        return {word for word in cls._EVIDENCE_TOKEN_RE.findall(str(text or "").casefold()) if word not in cls._EVIDENCE_STOP_WORDS}
-
-    @classmethod
-    def _evidence_tags(cls, tags: Any) -> set[str]:
-        if not isinstance(tags, list):
-            return set()
-        result: set[str] = set()
-        for raw in tags:
-            tag = cls._norm(str(raw))
-            if not tag or re.search(r"\d|:|%", tag):
-                continue
-            words = cls._evidence_words(tag)
-            if words:
-                result.add(" ".join(sorted(words)))
-        return result
 
     def __init__(self, db: Session) -> None:
         self.db = db
@@ -45,6 +26,8 @@ class DedupServiceV2:
         self.decisions = CatalogDedupRepository(db)
         self.filter_assignments = ProductFilterAssignmentService(db)
         self.site_sort_prices = SiteCatalogSortPriceService(db)
+        self.category_groups = ProductCategoryGroupService(db)
+        self._designer_aliases: dict[str, str] | None = None
 
     def count_decisions(self) -> int:
         return self.decisions.count_decisions()
@@ -62,12 +45,36 @@ class DedupServiceV2:
             if len(token) >= 3 and token not in stop_words
         ]
 
+    def _designer_alias_map(self) -> dict[str, str]:
+        """Каноническое имя дизайнера по всем вариантам его названия.
+
+        Один дизайнер приходит из источника под разными именами, и в
+        маппингах вкладки «Дизайнеры» они сведены к одному названию.
+        Сравнивать товары нужно по каноническому имени, иначе одинаковые
+        вещи, пришедшие под разными написаниями бренда, не найдутся.
+        """
+        if self._designer_aliases is None:
+            rows = self.db.query(
+                DesignerSourceName.source_name,
+                DesignerSourceName.designer_name,
+            ).all()
+            aliases: dict[str, str] = {}
+            for source_name, designer_name in rows:
+                source_key = self._norm(source_name)
+                designer_key = self._norm(designer_name)
+                if source_key and designer_key:
+                    aliases.setdefault(source_key, designer_key)
+            self._designer_aliases = aliases
+        return self._designer_aliases
+
     def _designer_key(self, payload: dict) -> str:
-        return self._norm(
-            payload.get("display_designer_name")
-            or payload.get("designer_name")
-            or payload.get("source_designer_name")
-        )
+        canonical = self._norm(payload.get("designer_name"))
+        if canonical:
+            return canonical
+        source_name = self._norm(payload.get("source_designer_name"))
+        if not source_name:
+            return ""
+        return self._designer_alias_map().get(source_name, source_name)
 
     def _blocking_keys(self, payload: dict) -> set[tuple[str, str]]:
         designer_key = self._designer_key(payload) or "__unknown__"
@@ -91,21 +98,6 @@ class DedupServiceV2:
         if value is None:
             return None
         return float(value)
-
-    @staticmethod
-    def _candidate_effective_weight(
-        *,
-        manual_weight_grams: int | None,
-        source_weight_grams: int | None,
-        rule_weight_grams: int | None,
-    ) -> int | None:
-        if manual_weight_grams is not None and int(manual_weight_grams) > 0:
-            return int(manual_weight_grams)
-        if source_weight_grams is not None and int(source_weight_grams) > 0:
-            return int(source_weight_grams)
-        if rule_weight_grams is not None and int(rule_weight_grams) > 0:
-            return int(rule_weight_grams)
-        return None
 
     @staticmethod
     def _source_price_summary_for_listing(listing) -> dict[str, Any] | None:
@@ -163,7 +155,7 @@ class DedupServiceV2:
             "representative_source_ref_id": None,
         }
 
-    def _candidate_payload_from_row(self, row) -> dict:
+    def _candidate_payload_from_row(self, row, *, category_group: str | None = None) -> dict:
         variant_price = self._candidate_price(getattr(row, "variant_price_amount", None))
         image_url = str(getattr(row, "image_url", "") or "").strip()
         show_images = bool(getattr(row, "show_images", True))
@@ -178,19 +170,13 @@ class DedupServiceV2:
             "designer_name": designer_name,
             "source_designer_name": source_designer_name,
             "display_designer_name": designer_name or source_designer_name,
-            "source_description_text": str(getattr(row, "source_description_text", "") or ""),
-            "source_tags": getattr(row, "source_tags", None) or [],
+            "category_group": category_group,
             "url": (str(getattr(row, "url", "") or "").strip() or None) if ingest_mode != "manual" else None,
             "price_summary": self._row_price_summary(
                 price=variant_price,
                 currency=str(getattr(row, "variant_currency_code", "") or "").upper() or None,
             ),
             "visibility_status": str(getattr(row, "visibility_status", "") or "visible"),
-            "effective_weight_grams": self._candidate_effective_weight(
-                manual_weight_grams=getattr(row, "manual_weight_grams", None),
-                source_weight_grams=getattr(row, "source_weight_grams", None),
-                rule_weight_grams=getattr(row, "rule_weight_grams", None),
-            ),
             "image_urls": [image_url] if image_url and show_images else [],
             "image_ids": [],
             "image_count": 1 if image_url and show_images else 0,
@@ -198,7 +184,6 @@ class DedupServiceV2:
 
     def _candidate_payload_from_product(self, product: Product) -> dict:
         listing = getattr(product, "primary_listing", None)
-        weight_rule = getattr(product, "weight_rule", None)
         designer_name = str(getattr(getattr(product, "designer", None), "name", "") or "").strip() or None
         source_designer_name = str(getattr(listing, "source_designer_raw", "") or "").strip() or None
         presentation = getattr(product, "presentation", None)
@@ -220,16 +205,10 @@ class DedupServiceV2:
             "designer_name": designer_name,
             "source_designer_name": source_designer_name,
             "display_designer_name": designer_name or source_designer_name,
-            "source_description_text": str(getattr(listing, "source_description_text", "") or ""),
-            "source_tags": getattr(listing, "source_tags", None) or [],
+            "category_group": None,
             "url": (str(getattr(listing, "url", "") or "").strip() or None) if listing is not None and ingest_mode != "manual" else None,
             "price_summary": self._source_price_summary_for_listing(listing),
             "visibility_status": str(getattr(product, "visibility_status", "") or "visible"),
-            "effective_weight_grams": self._candidate_effective_weight(
-                manual_weight_grams=getattr(product, "manual_weight_grams", None),
-                source_weight_grams=getattr(listing, "source_weight_grams", None) if listing is not None else None,
-                rule_weight_grams=getattr(weight_rule, "weight_grams", None),
-            ),
             "image_urls": [image_url] if image_url and show_images else [],
             "image_ids": [],
             "image_count": 1 if image_url and show_images else 0,
@@ -239,6 +218,12 @@ class DedupServiceV2:
         left_title = self._norm(left.get("title"))
         right_title = self._norm(right.get("title"))
         if not left_title or not right_title:
+            return 0.0, []
+        # Раздел товара: юбка и футболка в пару не попадают, а две рубашки
+        # из разных источников — попадают.
+        left_group = str(left.get("category_group") or "").strip()
+        right_group = str(right.get("category_group") or "").strip()
+        if not left_group or not right_group or left_group != right_group:
             return 0.0, []
         left_tokens = set(self._title_tokens(left_title))
         right_tokens = set(self._title_tokens(right_title))
@@ -264,19 +249,6 @@ class DedupServiceV2:
         if shared_tokens:
             reasons.append("shared_tokens")
             ratio += min(0.08, 0.02 * len(shared_tokens))
-        if left.get("effective_weight_grams") and right.get("effective_weight_grams") and left["effective_weight_grams"] == right["effective_weight_grams"]:
-            reasons.append("same_weight")
-            ratio += 0.05
-        title_words = self._evidence_words(left_title) | self._evidence_words(right_title)
-        description_words = (self._evidence_words(left.get("source_description_text")) & self._evidence_words(right.get("source_description_text"))) - title_words
-        shared_tags = self._evidence_tags(left.get("source_tags")) & self._evidence_tags(right.get("source_tags"))
-        # Do not reward a description word again when the same word is a tag.
-        shared_tags = {tag for tag in shared_tags if not set(tag.split()) <= (description_words | title_words)}
-        if description_words:
-            reasons.append("shared_description_words")
-        if shared_tags:
-            reasons.append("shared_source_tags")
-        ratio += min(0.075, min(0.04, 0.01 * len(description_words)) + min(0.04, 0.01 * len(shared_tags)))
         return min(ratio, 0.99), reasons
 
     @staticmethod
@@ -382,7 +354,14 @@ class DedupServiceV2:
         if len(ids) < 2:
             return
         rows = self.products.list_dedup_candidate_rows(product_ids=ids)
-        payloads = [self._candidate_payload_from_row(row) for row in rows]
+        category_groups = self.category_groups.group_slug_by_product_ids(ids)
+        payloads = [
+            self._candidate_payload_from_row(
+                row,
+                category_group=category_groups.get(int(getattr(row, "product_id", 0) or 0)),
+            )
+            for row in rows
+        ]
         targets = set(product_ids)
         for candidate in self._compute_candidate_rows_from_payloads(payloads):
             if candidate["left_product_id"] not in targets and candidate["right_product_id"] not in targets:
@@ -452,8 +431,12 @@ class DedupServiceV2:
     def scan_and_replace_candidates(self) -> int:
         payloads: list[dict] = []
         rows = self.products.list_dedup_candidate_rows()
+        category_groups = self.category_groups.group_slug_by_product_ids()
         for row in rows:
-            payload = self._candidate_payload_from_row(row)
+            payload = self._candidate_payload_from_row(
+                row,
+                category_group=category_groups.get(int(getattr(row, "product_id", 0) or 0)),
+            )
             if payload.get("visibility_status") == "hidden":
                 continue
             payloads.append(payload)

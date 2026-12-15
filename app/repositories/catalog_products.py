@@ -566,25 +566,19 @@ class CatalogProductRepository:
             self.session.query(
                 Product.id.label("product_id"),
                 Product.visibility_status.label("visibility_status"),
-                Product.manual_weight_grams.label("manual_weight_grams"),
                 ProductPresentation.title_override.label("title_override"),
-                WeightRule.weight_grams.label("rule_weight_grams"),
                 Designer.name.label("designer_name"),
                 ProductListing.id.label("listing_id"),
                 ProductListing.ingest_mode.label("ingest_mode"),
                 ProductListing.url.label("url"),
                 ProductListing.source_title.label("source_title"),
-                ProductListing.source_description_text.label("source_description_text"),
-                ProductListing.source_tags.label("source_tags"),
                 ProductListing.source_designer_raw.label("source_designer_raw"),
-                ProductListing.source_weight_grams.label("source_weight_grams"),
                 SourceSetting.show_images.label("show_images"),
                 first_image_sq.c.image_url.label("image_url"),
                 first_priced_variant_sq.c.price_amount.label("variant_price_amount"),
                 first_priced_variant_sq.c.currency_code.label("variant_currency_code"),
             )
             .outerjoin(ProductPresentation, ProductPresentation.product_id == Product.id)
-            .outerjoin(WeightRule, WeightRule.id == Product.weight_rule_id)
             .outerjoin(Designer, Designer.id == Product.designer_id)
             .outerjoin(ProductListing, ProductListing.id == Product.primary_listing_id)
             .outerjoin(Source, Source.id == ProductListing.source_id)

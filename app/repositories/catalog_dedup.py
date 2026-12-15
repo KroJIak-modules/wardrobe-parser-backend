@@ -147,18 +147,41 @@ class CatalogDedupRepository:
             self.session.add(ProductDedupDecisionMember(decision_id=int(decision_id), product_id=product_id))
         self.session.flush()
 
-    def list_decisions(self, *, limit: int, offset: int) -> list[ProductDedupDecision]:
+    def list_decisions(
+        self,
+        *,
+        limit: int,
+        offset: int,
+        action: str | None = None,
+        sort: str = "new",
+    ) -> list[ProductDedupDecision]:
+        query = self.session.query(ProductDedupDecision).options(joinedload(ProductDedupDecision.members))
+        normalized_action = str(action or "").strip().lower()
+        if normalized_action:
+            query = query.filter(ProductDedupDecision.decision_kind == normalized_action)
+        normalized_sort = str(sort or "new").strip().lower()
+        if normalized_sort == "old":
+            query = query.order_by(ProductDedupDecision.id.asc())
+        elif normalized_sort == "action":
+            query = query.order_by(
+                ProductDedupDecision.decision_kind.asc(),
+                ProductDedupDecision.id.desc(),
+            )
+        else:
+            query = query.order_by(ProductDedupDecision.id.desc())
         return (
-            self.session.query(ProductDedupDecision)
-            .options(joinedload(ProductDedupDecision.members))
-            .order_by(ProductDedupDecision.id.desc())
+            query
             .offset(max(0, int(offset)))
             .limit(max(1, int(limit)))
             .all()
         )
 
-    def count_decisions(self) -> int:
-        return int(self.session.query(ProductDedupDecision.id).count())
+    def count_decisions(self, *, action: str | None = None) -> int:
+        query = self.session.query(ProductDedupDecision.id)
+        normalized_action = str(action or "").strip().lower()
+        if normalized_action:
+            query = query.filter(ProductDedupDecision.decision_kind == normalized_action)
+        return int(query.count())
 
     def get_dedup_fingerprint(self) -> tuple[int, int | None]:
         count, max_id = self.session.query(
