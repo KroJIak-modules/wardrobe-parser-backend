@@ -540,11 +540,27 @@ def upload_product_image_by_url(payload: ProductUrlRequest, db: Session = Depend
 
 
 @router.get("/products/images/{image_id}")
-def get_product_image(image_id: int, db: Session = Depends(get_db)) -> FileResponse:
+def get_product_image(
+    image_id: int,
+    w: int | None = Query(default=None, ge=64, le=4000),
+    q: int = Query(default=82, ge=40, le=100),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """Фото товара.
+
+    Свои загруженные фотографии отдаём уменьшенной копией нужной ширины:
+    карточкам в панели управления качество важнее, а оригинал остаётся целым.
+    """
     asset = db.query(ImageAsset).filter(ImageAsset.id == int(image_id)).one_or_none()
     if asset is None:
         raise NotFoundError("Изображение не найдено")
-    return FileResponse(MediaAssetService(db).resolve_file_path(asset), media_type=asset.mime_type)
+    media_service = MediaAssetService(db)
+    if w is not None:
+        variant = media_service.render_variant_file(asset, width=w, quality=q)
+        if variant is not None:
+            variant_path, variant_mime = variant
+            return FileResponse(variant_path, media_type=variant_mime)
+    return FileResponse(media_service.resolve_file_path(asset), media_type=asset.mime_type)
 
 
 @router.post("/products/preview-by-url", dependencies=[Depends(require_permission("control.showcase.edit"))])
