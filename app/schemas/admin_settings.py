@@ -33,6 +33,7 @@ class WeightMissingProductResponse(BaseModel):
     url: str
     source_id: int | None = None
     source_name: str | None = None
+    image_url: str | None = None
 
 
 class WeightRecalcStatusResponse(BaseModel):

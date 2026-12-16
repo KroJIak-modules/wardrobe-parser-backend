@@ -321,6 +321,12 @@ class SiteContentService:
             int(item.id): item
             for item in self.db.query(SiteQuestionItem).order_by(SiteQuestionItem.position.asc(), SiteQuestionItem.id.asc()).all()
         }
+        # Move existing positions outside the destination range before swaps,
+        # inserts or removals; PostgreSQL enforces uniqueness per statement.
+        temporary_start = max([len(payload.items), *(int(item.position) for item in existing_by_id.values())], default=0) + 1
+        for offset, entity in enumerate(existing_by_id.values()):
+            entity.position = temporary_start + offset
+        self.db.flush()
         seen_ids: set[int] = set()
         ordered_items: list[SiteQuestionItem] = []
         for position, raw_item in enumerate(payload.items, start=1):

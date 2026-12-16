@@ -5,21 +5,27 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.exceptions import NotFoundError, ValidationError
 from app.models import (
     CustomCatalog,
     CustomCatalogProduct,
+    AdminProductView,
     Designer,
     Filter,
     FilterManualProduct,
     ImageAsset,
     Product,
+    ProductDedupCandidate,
     ProductDedupDecision,
+    ProductDedupDecisionMember,
+    ProductFilterAssignment,
     ProductListing,
     ProductListingGalleryImage,
     ProductListingMember,
+    ProductPresentation,
 )
 from app.repositories.catalog_products import CatalogProductRepository
 from app.repositories.catalog_taxonomy import CatalogTaxonomyRepository
@@ -1415,6 +1421,12 @@ class ProductWriteService:
         }
         deleted_product_ids = source_only_product_ids - dedup_product_ids
         if deleted_product_ids:
+            # Remove dependent rows set-wise before deleting products. Letting
+            # FK cascades do this per product is extremely costly for sources
+            # with thousands of products. Surviving/dedup products are excluded.
+            for model in (AdminProductView, CustomCatalogProduct, FilterManualProduct, ProductDedupDecisionMember, ProductFilterAssignment, ProductListingGalleryImage, ProductPresentation, ProductListingMember):
+                self.db.query(model).filter(model.product_id.in_(deleted_product_ids)).delete(synchronize_session=False)
+            self.db.query(ProductDedupCandidate).filter(or_(ProductDedupCandidate.left_product_id.in_(deleted_product_ids), ProductDedupCandidate.right_product_id.in_(deleted_product_ids))).delete(synchronize_session=False)
             self.db.query(Product).filter(Product.id.in_(deleted_product_ids)).delete(synchronize_session=False)
             self.db.flush()
 

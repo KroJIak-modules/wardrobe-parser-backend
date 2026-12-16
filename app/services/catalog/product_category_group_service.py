@@ -41,7 +41,6 @@ class ProductCategoryGroupService:
         }
         node_by_id = {int(node.id): node for node in nodes}
         node_by_filter_id = {int(node.filter_id): node for node in nodes}
-        node_by_filter_id = {int(node.filter_id): node for node in nodes}
         group: dict[str, str] = {}
         for filter_id, slug in slug_by_filter_id.items():
             if not slug:
@@ -57,13 +56,16 @@ class ProductCategoryGroupService:
         self._group_by_filter_slug = group
         return group
 
-    def group_slug_by_product_ids(
+    def category_info_by_product_ids(
         self,
         product_ids: Iterable[int] | None = None,
-    ) -> dict[int, str]:
-        """Раздел товара по действующей категории.
+    ) -> dict[int, dict[str, str]]:
+        """Категория товара и её раздел.
 
-        Без product_ids отдаёт разделы для всех товаров с назначенной
+        Раздел — родитель конечной категории: «Рубашки и поло» и «Футболки и
+        топы» относятся к разделу «Верх», а «Шорты» — к «Низ».
+
+        Без product_ids отдаёт категории для всех товаров с назначенной
         категорией — так дедубликация читает их одним запросом.
         """
         revision = self.applied_revision()
@@ -73,6 +75,7 @@ class ProductCategoryGroupService:
             self.db.query(
                 ProductFilterAssignment.product_id,
                 ProductFilterAssignment.filter_slug,
+                ProductFilterAssignment.filter_label,
             )
             .filter(ProductFilterAssignment.revision == revision)
         )
@@ -83,10 +86,24 @@ class ProductCategoryGroupService:
             query = query.filter(ProductFilterAssignment.product_id.in_(normalized_ids))
         rows = query.all()
         group_by_slug = self.group_slug_by_filter_slug()
-        result: dict[int, str] = {}
-        for product_id, filter_slug in rows:
+        result: dict[int, dict[str, str]] = {}
+        for product_id, filter_slug, filter_label in rows:
             slug = str(filter_slug or "").strip()
             if product_id is None or not slug:
                 continue
-            result[int(product_id)] = group_by_slug.get(slug, slug)
+            result[int(product_id)] = {
+                "slug": slug,
+                "label": str(filter_label or "").strip() or slug,
+                "group": group_by_slug.get(slug, slug),
+            }
         return result
+
+    def group_slug_by_product_ids(
+        self,
+        product_ids: Iterable[int] | None = None,
+    ) -> dict[int, str]:
+        """Раздел товара по действующей категории."""
+        return {
+            int(product_id): str(info["group"])
+            for product_id, info in self.category_info_by_product_ids(product_ids).items()
+        }

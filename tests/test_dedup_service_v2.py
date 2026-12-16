@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from app.services.catalog.dedup_service_v2 import DedupServiceV2
 
 
-def test_pairs_from_different_categories_are_not_matched() -> None:
+def test_different_sections_are_not_matched() -> None:
     """Юбка и футболка в пару не попадают: раздел товара разный."""
     service = DedupServiceV2.__new__(DedupServiceV2)
     left = {"title": "Dragon bomber jacket", "designer_name": "Chrome Hearts", "category_group": "verh"}
@@ -35,7 +35,7 @@ def test_same_category_allows_pair() -> None:
 
     score, reasons = service._candidate_score(left, right)
 
-    assert score > 0.9
+    assert score >= 0.99
     assert "same_designer" in reasons
 
 
@@ -48,8 +48,74 @@ def test_designer_aliases_are_respected() -> None:
 
     score, reasons = service._candidate_score(left, right)
 
-    assert score > 0.9
+    assert score >= 0.99
     assert "same_designer" in reasons
+
+
+def test_similar_unmapped_designer_names_are_a_candidate_signal() -> None:
+    service = DedupServiceV2.__new__(DedupServiceV2)
+    service._designer_aliases = {}
+    left = {"title": "Classic logo hoodie", "source_designer_name": "Chrome Hearts Limited", "category_group": "verh"}
+    right = {"title": "Classic logo hoodie", "source_designer_name": "Chrome Hearts", "category_group": "verh"}
+
+    score, reasons = service._candidate_score(left, right)
+
+    assert score >= 0.84
+    assert "similar_designer" in reasons
+
+
+def test_different_designer_does_not_receive_exact_name_bonus() -> None:
+    service = DedupServiceV2.__new__(DedupServiceV2)
+    left = {"title": "Classic logo hoodie", "designer_name": "Chrome Hearts", "category_group": "verh"}
+    right = {"title": "Classic logo hoodie", "designer_name": "Rick Owens", "category_group": "verh"}
+
+    score, reasons = service._candidate_score(left, right)
+
+    assert "same_designer" not in reasons
+    assert "similar_designer" not in reasons
+    assert score < 0.84
+
+
+def test_close_title_score_is_not_pushed_to_maximum_by_designer_and_shared_words() -> None:
+    service = DedupServiceV2.__new__(DedupServiceV2)
+    left = {"title": "Gathered Twist Knot Dress", "designer_name": "Simone Rocha", "category_group": "verh"}
+    right = {"title": "Gathered Twist Knot Top", "designer_name": "Simone Rocha", "category_group": "verh"}
+
+    score, reasons = service._candidate_score(left, right)
+
+    assert score < 0.84
+    assert "same_designer" in reasons
+    assert "close_title" in reasons
+
+
+def test_shared_variant_skus_recover_pair_with_different_designers_and_categories() -> None:
+    service = DedupServiceV2.__new__(DedupServiceV2)
+    skus = {(1, "model-black-s"), (1, "model-black-m")}
+    left = {"id": 1, "title": "Straight Jeans with Chain Belt", "designer_name": "Jaded London", "category_group": "niz", "_skus": skus}
+    right = {"id": 2, "title": "Straight Jeans with Waist Chain", "designer_name": "Jaded Man", "category_group": None, "_skus": skus}
+    service._decided_pair_keys = lambda: set()
+
+    candidates = service._compute_candidate_rows_from_payloads([left, right])
+    assert len(candidates) == 1
+    assert candidates[0]["score"] >= 0.84
+    assert candidates[0]["reasons"] == ["shared_skus"]
+
+
+def test_skus_from_different_sources_and_single_sku_do_not_override_designer() -> None:
+    service = DedupServiceV2.__new__(DedupServiceV2)
+    left = {"title": "Classic logo hoodie", "designer_name": "Chrome Hearts", "category_group": "verh", "_skus": {(1, "model-s"), (1, "model-m")}}
+    right = {"title": "Classic logo hoodie", "designer_name": "Rick Owens", "category_group": "verh", "_skus": {(2, "model-s"), (2, "model-m")}}
+    assert service._candidate_score(left, right)[0] < 0.84
+    right["_skus"] = {(1, "model-s")}
+    assert service._candidate_score(left, right)[0] < 0.84
+
+
+def test_shared_skus_do_not_override_completely_unrelated_titles() -> None:
+    service = DedupServiceV2.__new__(DedupServiceV2)
+    skus = {(1, "model-black-s"), (1, "model-black-m")}
+    left = {"title": "Leather ankle boots", "designer_name": "A", "category_group": "shoes", "_skus": skus}
+    right = {"title": "Cotton summer dress", "designer_name": "B", "category_group": "clothes", "_skus": skus}
+    assert service._candidate_score(left, right)[0] == 0
 
 
 def _product(product_id: int, *, primary_listing_id: int) -> SimpleNamespace:
@@ -92,6 +158,9 @@ class _FakeProductsRepo:
         self.deleted_product_ids: list[int] = []
 
     def list_dedup_candidate_rows(self, *, product_ids=None):
+        return []
+
+    def list_dedup_skus(self, *, product_ids):
         return []
 
     def get_product(self, product_id: int):

@@ -28,7 +28,6 @@ from app.services.catalog.filter_assignment_service import ProductFilterAssignme
 from app.services.catalog.product_query_service import ProductQueryService
 from app.services.catalog.product_visibility_service import ProductVisibilityService
 from app.services.catalog.showcase_state_cache import (
-    DESIGNER_STATE_CACHE_KEY,
     TAXONOMY_STATE_CACHE_KEY,
     state_cache,
 )
@@ -274,15 +273,9 @@ class AdminEditorService:
         return items
 
     def list_designer_editor_state(self, *, reconcile: bool = False) -> dict:
-        if not reconcile and self._designer_editor_state_cache is not None:
-            # Состояние дизайнеров считается один раз на экземпляр сервиса:
-            # и таксономия, и шапка витрины запрашивают его в одном запросе,
-            # а расчёт строится по всему каталогу.
-            return self._designer_editor_state_cache
         sync = DesignerCatalogSyncService(self.db)
         if reconcile:
             sync.reconcile(sync_product_links=False)
-            state_cache().invalidate()
         count_by_source_name = sync.source_brand_product_counts()
         mapping_rows = self.db.query(DesignerSourceName).all()
         mapping_by_source_name = {
@@ -306,7 +299,11 @@ class AdminEditorService:
                     "source_public_product_count": public_count,
                     "designer_name": mapped_designer_name or source_name,
                     "include_in_designers": bool(True if mapping is None else getattr(mapping, "is_enabled", True)),
-                    "is_admin_touched": bool(False if mapping is None else getattr(mapping, "is_admin_touched", False)),
+                    "is_admin_touched": bool(
+                        False
+                        if mapping is None
+                        else getattr(mapping, "is_admin_touched", False) and not getattr(mapping, "is_enabled", True)
+                    ),
                 }
             )
 
@@ -321,9 +318,48 @@ class AdminEditorService:
             ),
             key=lambda item: (str(item["name"]).casefold(), str(item["id"])),
         )
-        state = {"rows": result_rows, "designers": designers}
-        self._designer_editor_state_cache = state
-        return state
+        return {"rows": result_rows, "designers": designers}
+
+    def designer_editor_reset_state(self, *, designer_id: int) -> dict:
+        """Return editor payload for one designer without recounting all brands."""
+        designer = self.db.query(Designer).filter(Designer.id == int(designer_id)).one_or_none()
+        if designer is None:
+            raise NotFoundError("Дизайнер не найден")
+        mappings = (
+            self.db.query(DesignerSourceName)
+            .options(joinedload(DesignerSourceName.designer))
+            .filter(DesignerSourceName.designer_id == int(designer.id))
+            .all()
+        )
+        names = [mapping.source_name for mapping in mappings if mapping.source_name]
+        count_service = DesignerCatalogSyncService(self.db)
+        raw_counts = count_service.source_brand_counts_for_brands(
+            names,
+            public_candidates_only=False,
+        )
+        public_counts = count_service.source_brand_counts_for_brands(
+            names,
+            public_candidates_only=True,
+        )
+        return {
+            "rows": [
+                {
+                    "source_brand": name,
+                    "source_product_count": raw_counts.get(self._normalize_text(name), (0, 0, 0))[1],  # type: ignore[index]
+                    "source_non_public_product_count": raw_counts.get(self._normalize_text(name), (0, 0, 0))[2],  # type: ignore[index]
+                    "source_public_product_count": int(public_counts.get(self._normalize_text(name), 0) or 0),
+                    "designer_name": next((mapping.designer_name or name for mapping in mappings if mapping.source_name == name), name),
+                    "include_in_designers": next((bool(mapping.is_enabled) for mapping in mappings if mapping.source_name == name), False),
+                    "is_admin_touched": False,
+                }
+                for name in names
+            ],
+            "designers": [{
+                "id": str(designer.id),
+                "name": self._normalize_text(designer.name),
+                "description": str(designer.description or ""),
+            }],
+        }
 
     def save_designer_editor_state(self, payload: dict) -> dict:
         rows = payload.get("rows") if isinstance(payload.get("rows"), list) else []
@@ -368,21 +404,17 @@ class AdminEditorService:
                     name=designer_name,
                     slug=next_slug(designer_name),
                     origin_kind="manual",
-                    is_admin_touched=True,
+                    is_admin_touched=False,
                     is_enabled=True,
                 )
                 self.db.add(entity)
                 self.db.flush()
                 existing_designers[int(entity.id)] = entity
             next_description = str(raw_designer.get("description") or "").strip() or None
-            if (
-                self._normalize_text(entity.name) != designer_name
-                or (entity.description or None) != next_description
-            ):
+            if self._normalize_text(entity.name) != designer_name or (entity.description or None) != next_description:
                 entity.is_admin_touched = True
             entity.name = designer_name
             entity.description = next_description
-            entity.is_enabled = True
             desired_designer_ids.add(int(entity.id))
         existing_source_mappings = {
             self._normalize_text(row.source_name): row
@@ -416,11 +448,8 @@ class AdminEditorService:
                 self.db.flush()
                 existing_source_mappings[source_name] = mapping
             next_designer_name = designer_name or source_name
-            if (
-                self._normalize_text(mapping.designer_name) != next_designer_name
-                or bool(mapping.is_enabled) != include_in_designers
-            ):
-                mapping.is_admin_touched = True
+            if bool(mapping.is_enabled) != include_in_designers:
+                mapping.is_admin_touched = not include_in_designers
             if bool(mapping.is_enabled) != include_in_designers:
                 visibility_source_names.add(source_name)
             mapping.designer_name = next_designer_name
@@ -458,8 +487,6 @@ class AdminEditorService:
             existing_designers.pop(designer_id, None)
 
         self.db.flush()
-        self._designer_editor_state_cache = None
-        state_cache().invalidate()
         return self.list_designer_editor_state(reconcile=False)
 
     def delete_designer(self, designer_id: int) -> dict:
@@ -487,25 +514,25 @@ class AdminEditorService:
             mapping.is_admin_touched = False
 
         affected_products = (
-            self.db.query(Product)
-            .options(joinedload(Product.presentation))
+            self.db.query(Product.id, ProductListing.source_designer_raw)
+            .outerjoin(ProductListing, ProductListing.id == Product.primary_listing_id)
             .filter(Product.designer_id == int(designer.id))
             .all()
         )
-        for product in affected_products:
-            product.designer_id = None
-            presentation = product.presentation
-            if (
-                presentation is not None
-                and self._normalize_text(presentation.brand_override_name) == designer_name
-            ):
-                presentation.brand_override_name = None
+        affected_ids = [int(product_id) for product_id, _ in affected_products]
+        affected_source_brands.update(self._normalize_text(name) for _, name in affected_products if self._normalize_text(name))
+        if affected_ids:
+            (self.db.query(ProductPresentation)
+                .filter(ProductPresentation.product_id.in_(affected_ids))
+                .filter(func.regexp_replace(func.trim(ProductPresentation.brand_override_name), r"\s+", " ", "g") == designer_name)
+                .update({ProductPresentation.brand_override_name: None}, synchronize_session="fetch"))
+            self.db.query(Product).filter(Product.id.in_(affected_ids)).update({Product.designer_id: None}, synchronize_session="fetch")
 
         self.db.flush()
         self.db.delete(designer)
         self.db.flush()
 
-        DesignerCatalogSyncService(self.db).reconcile(sync_product_links=True)
+        DesignerCatalogSyncService(self.db).reconcile(sync_product_links=True, product_link_source_brands=affected_source_brands)
         ProductVisibilityService(self.db).refresh_source_brands(affected_source_brands)
         self.db.flush()
         self._designer_editor_state_cache = None
@@ -519,38 +546,48 @@ class AdminEditorService:
 
         mappings = (
             self.db.query(DesignerSourceName)
+            .options(joinedload(DesignerSourceName.designer))
             .filter(func.lower(DesignerSourceName.source_name) == normalized_source_brand.lower())
-            .order_by(
-                DesignerSourceName.is_admin_touched.desc(),
-                DesignerSourceName.id.asc(),
-            )
+            .order_by(DesignerSourceName.id.asc())
             .all()
         )
         if not mappings:
             raise ValidationError("Бренд-источник не найден")
 
-        source_names = [mapping.source_name for mapping in mappings]
+        source_names = [mapping.source_name for mapping in mappings if mapping.source_name]
+        public_counts = DesignerCatalogSyncService(self.db).source_brand_counts_for_brands(
+            source_names,
+            public_candidates_only=True,
+        )
         for mapping in mappings:
-            mapping.is_enabled = bool(include_in_designers)
-            mapping.is_admin_touched = True
-        if include_in_designers:
-            DesignerCatalogSyncService(self.db).sync_product_links_for_source_brands(source_names)
+            should_enable = bool(include_in_designers) and int(public_counts.get(self._normalize_text(mapping.source_name), 0) or 0) > 0
+            mapping.is_enabled = should_enable
+            mapping.is_admin_touched = not bool(include_in_designers)
+        sync = DesignerCatalogSyncService(self.db)
+        enabled_source_names = [mapping.source_name for mapping in mappings if mapping.is_enabled and mapping.source_name]
+        if enabled_source_names:
+            sync.sync_product_links_for_source_brands(enabled_source_names)
         ProductVisibilityService(self.db).refresh_source_brands(source_names)
         self.db.flush()
-        self._designer_editor_state_cache = None
-        state_cache().invalidate()
+        if isinstance(self._designer_editor_state_cache, dict):
+            names_set = set(source_names)
+            next_rows = [
+                {**row,
+                 "include_in_designers": bool(include_in_designers) and int(public_counts.get(self._normalize_text(row.get("source_brand")), 0) or 0) > 0,
+                 "is_admin_touched": not bool(include_in_designers) and row.get("source_brand") in names_set} if row.get("source_brand") in names_set else row
+                for row in self._designer_editor_state_cache.get("rows", [])
+            ]
+            self._designer_editor_state_cache = {**self._designer_editor_state_cache, "rows": next_rows}
         return {
             "source_brand": normalized_source_brand,
-            "include_in_designers": bool(include_in_designers),
+            "include_in_designers": any(bool(mapping.is_enabled) for mapping in mappings),
         }
 
     def reset_designer_manual_state(self, *, designer_id: int) -> dict:
-        """Снимает ручное состояние брендов дизайнера.
+        """Снимает ручной запрет у связанных брендов.
 
         После сброса снова действует автоматическое правило: бренд с
-        публичными товарами включён, бренд без товаров выключен. Ручное
-        выключение админом при этом не отменяется само — сбросить его
-        нужно явно.
+        публичными товарами включён, бренд без товаров выключен.
         """
         designer = self.db.query(Designer).filter(Designer.id == int(designer_id)).one_or_none()
         if designer is None:
@@ -558,25 +595,31 @@ class AdminEditorService:
 
         mappings = (
             self.db.query(DesignerSourceName)
+            .options(joinedload(DesignerSourceName.designer))
             .filter(DesignerSourceName.designer_id == int(designer.id))
             .all()
         )
         if not mappings:
             raise ValidationError("У дизайнера нет связанных брендов")
 
-        source_names = [mapping.source_name for mapping in mappings if mapping.source_name]
+        count_service = DesignerCatalogSyncService(self.db)
+        public_counts = count_service.source_brand_counts_for_brands(
+            [mapping.source_name for mapping in mappings if mapping.source_name],
+            public_candidates_only=True,
+        )
+        affected_source_names = [mapping.source_name for mapping in mappings if mapping.source_name]
         for mapping in mappings:
+            next_enabled = int(public_counts.get(normalize_designer_text(mapping.source_name), 0) or 0) > 0
+            if bool(mapping.is_enabled) != next_enabled:
+                mapping.is_enabled = next_enabled
             mapping.is_admin_touched = False
 
-        # Автоматическое правило пересчитывает состояние брендов: после
-        # сброса ручных флагов reconcile включает бренды с публичными
-        # товарами и выключает пустые.
-        DesignerCatalogSyncService(self.db).reconcile(sync_product_links=True)
-        ProductVisibilityService(self.db).refresh_source_brands(source_names)
         self.db.flush()
-        self._designer_editor_state_cache = None
-        state_cache().invalidate()
-        return self.list_designer_editor_state(reconcile=False)
+        enabled_source_names = [mapping.source_name for mapping in mappings if mapping.source_name and mapping.is_enabled]
+        if enabled_source_names:
+            count_service.sync_product_links_for_source_brands(enabled_source_names)
+        ProductVisibilityService(self.db).refresh_source_brands(affected_source_names)
+        return self.designer_editor_reset_state(designer_id=int(designer.id))
 
     def list_taxonomy_editor_state(self) -> dict:
         cached = state_cache().get(TAXONOMY_STATE_CACHE_KEY)
@@ -769,6 +812,12 @@ class AdminEditorService:
             designer_name = self._normalize_text(row.get("designer_name"))
             if designer_name:
                 product_count_by_designer[designer_name] += int(row.get("source_public_product_count") or 0)
+        enabled_designers = set()
+        for row in designer_state["rows"]:
+            if row.get("include_in_designers"):
+                name = self._normalize_text(row.get("designer_name"))
+                if name:
+                    enabled_designers.add(name)
         designer_directory = [
             {
                 "id": str(item["id"]),
@@ -776,7 +825,9 @@ class AdminEditorService:
                 "product_count": int(product_count_by_designer.get(str(item["name"]), 0)),
             }
             for item in designer_state["designers"]
-            if str(item.get("name") or "").strip() and int(product_count_by_designer.get(str(item["name"]), 0)) > 0
+            if str(item.get("name") or "").strip()
+            and str(item.get("name")) in enabled_designers
+            and int(product_count_by_designer.get(str(item["name"]), 0)) > 0
         ]
         designer_directory.sort(key=lambda item: (str(item["label"]), str(item["id"])))
 

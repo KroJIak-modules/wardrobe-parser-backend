@@ -14,6 +14,10 @@ class DesignerCatalogSyncService:
     def __init__(self, db: Session) -> None:
         self.db = db
 
+    @staticmethod
+    def _mapping_is_custom(mapping: DesignerSourceName) -> bool:
+        return normalize_designer_text(mapping.designer_name) != normalize_designer_text(mapping.source_name)
+
     def _source_brand_count_query(self):
         source_brand = func.coalesce(ProductPresentation.brand_override_name, ProductListing.source_designer_raw)
         return source_brand, (
@@ -52,6 +56,41 @@ class DesignerCatalogSyncService:
         )
         return self._counts_by_source_brand(rows)
 
+    def source_brand_counts_for_brands(
+        self,
+        source_brands: list[str],
+        *,
+        public_candidates_only: bool,
+    ) -> dict[str, int] | dict[str, tuple[int, int, int]]:
+        """Count only requested brands for targeted reset operations."""
+        normalized = {normalize_designer_text(value) for value in source_brands}
+        normalized.discard("")
+        if not normalized:
+            return {}
+        self.db.flush()
+        source_brand, query = self._source_brand_count_query()
+        query = query.filter(func.lower(source_brand).in_({value.lower() for value in normalized}))
+        if public_candidates_only:
+            query = query.filter(public_product_candidate_condition())
+            rows = query.with_entities(
+                source_brand.label("source_brand"),
+                func.count(Product.id).label("source_product_count"),
+            ).group_by(source_brand).all()
+            counts = {name.casefold(): count for name, count in self._counts_by_source_brand(rows).items()}
+            return {brand: counts.get(brand.casefold(), 0) for brand in normalized}
+        rows = query.with_entities(
+            source_brand.label("source_brand"),
+            func.count(Product.id).label("total_count"),
+            func.count(Product.id).filter(public_product_condition()).label("public_count"),
+        ).group_by(source_brand).all()
+        counts: dict[str, tuple[int, int, int]] = {}
+        for row in rows:
+            name = normalize_designer_text(row.source_brand)
+            total_count = int(row.total_count or 0)
+            public_count = int(row.public_count or 0)
+            counts[name] = (public_count, total_count, max(0, total_count - public_count))
+        return {brand: counts.get(brand, (0, 0, 0)) for brand in normalized}
+
     def source_brand_product_counts(self) -> dict[str, tuple[int, int, int]]:
         """Return public, total, and non-public active primary-product counts by source brand."""
         self.db.flush()
@@ -87,14 +126,55 @@ class DesignerCatalogSyncService:
             self.db.query(DesignerSourceName)
             .options(joinedload(DesignerSourceName.designer))
             .filter(func.lower(DesignerSourceName.source_name).in_({brand.lower() for brand in normalized_brands}))
-            .order_by(DesignerSourceName.is_admin_touched.desc(), DesignerSourceName.id.asc())
+            .order_by(DesignerSourceName.is_enabled.asc(), DesignerSourceName.is_admin_touched.desc(), DesignerSourceName.id.asc())
             .all()
         )
         designer_ids: dict[str, int] = {}
+        manually_disabled: set[str] = set()
         for mapping in mappings:
-            source_brand = normalize_designer_text(mapping.source_name)
+            source_brand = normalize_designer_text(mapping.source_name).casefold()
+            if source_brand and bool(mapping.is_admin_touched) and not bool(mapping.is_enabled):
+                manually_disabled.add(source_brand)
             if source_brand and mapping.designer_id is not None:
+                if source_brand in manually_disabled:
+                    continue
+                if not bool(mapping.is_enabled):
+                    continue
                 designer_ids.setdefault(source_brand, int(mapping.designer_id))
+        source_brand = func.coalesce(ProductPresentation.brand_override_name, ProductListing.source_designer_raw)
+        products = (
+            self.db.query(Product)
+            .join(ProductListing, ProductListing.id == Product.primary_listing_id)
+            .outerjoin(ProductPresentation, ProductPresentation.product_id == Product.id)
+            .options(joinedload(Product.primary_listing), joinedload(Product.presentation))
+            .filter(Product.lifecycle_status == "active")
+            .filter(func.lower(source_brand).in_({brand.lower() for brand in normalized_brands}))
+            .all()
+        )
+        for product in products:
+            source_brand_name = normalize_designer_text(
+                getattr(product.presentation, "brand_override_name", None)
+                or getattr(product.primary_listing, "source_designer_raw", None)
+            ).casefold()
+            if source_brand_name in manually_disabled:
+                product.designer_id = None
+            elif source_brand_name in designer_ids:
+                product.designer_id = designer_ids[source_brand_name]
+        self.db.flush()
+
+    def detach_product_links_for_source_brands(self, source_brands: list[str]) -> None:
+        """Remove hidden brands from designer facets without catalog-wide reconcile."""
+        normalized_brands = {normalize_designer_text(source_brand) for source_brand in source_brands}
+        normalized_brands.discard("")
+        if not normalized_brands:
+            return
+        mappings = (
+            self.db.query(DesignerSourceName)
+            .options(joinedload(DesignerSourceName.designer))
+            .filter(func.lower(DesignerSourceName.source_name).in_({brand.lower() for brand in normalized_brands}))
+            .order_by(DesignerSourceName.is_enabled.asc(), DesignerSourceName.is_admin_touched.desc(), DesignerSourceName.id.asc())
+            .all()
+        )
         source_brand = func.coalesce(ProductPresentation.brand_override_name, ProductListing.source_designer_raw)
         products = (
             self.db.query(Product)
@@ -105,12 +185,7 @@ class DesignerCatalogSyncService:
             .all()
         )
         for product in products:
-            source_brand_name = normalize_designer_text(
-                getattr(product.presentation, "brand_override_name", None)
-                or getattr(product.primary_listing, "source_designer_raw", None)
-            )
-            if source_brand_name in designer_ids:
-                product.designer_id = designer_ids[source_brand_name]
+            product.designer_id = None
         self.db.flush()
 
     def reconcile(
@@ -119,6 +194,7 @@ class DesignerCatalogSyncService:
         sync_product_links: bool = True,
         refresh_visibility: bool = True,
         track_reappearance: bool = False,
+        product_link_source_brands: set[str] | None = None,
     ) -> None:
         self.db.flush()
         source_counts = self.source_brand_counts(public_candidates_only=False)
@@ -127,14 +203,16 @@ class DesignerCatalogSyncService:
         mappings = (
             self.db.query(DesignerSourceName)
             .options(joinedload(DesignerSourceName.designer))
-            .order_by(DesignerSourceName.is_admin_touched.desc(), DesignerSourceName.id.asc())
+            .order_by(DesignerSourceName.is_enabled.asc(), DesignerSourceName.is_admin_touched.desc(), DesignerSourceName.id.asc())
             .all()
         )
         mapping_by_source_name: dict[str, DesignerSourceName] = {}
         for mapping in mappings:
             source_name = normalize_designer_text(mapping.source_name)
             if source_name:
-                mapping_by_source_name.setdefault(source_name, mapping)
+                existing = mapping_by_source_name.get(source_name)
+                if existing is None or (not bool(mapping.is_enabled) and bool(mapping.is_admin_touched)):
+                    mapping_by_source_name[source_name] = mapping
 
         designers = self.db.query(Designer).order_by(Designer.id.asc()).all()
         designers_by_id = {int(designer.id): designer for designer in designers}
@@ -182,11 +260,11 @@ class DesignerCatalogSyncService:
             return created
 
         def mapping_is_protected(mapping: DesignerSourceName, linked: Designer | None) -> bool:
-            if bool(mapping.is_admin_touched):
+            if bool(mapping.is_admin_touched) and not bool(mapping.is_enabled):
                 return True
             if linked is None:
                 return False
-            return str(linked.origin_kind or "manual") == "manual" or bool(linked.is_admin_touched)
+            return str(linked.origin_kind or "manual") == "manual" or bool(linked.is_admin_touched) or self._mapping_is_custom(mapping)
 
         for source_name in source_counts:
             mapping = mapping_by_source_name.get(source_name)
@@ -201,11 +279,13 @@ class DesignerCatalogSyncService:
                 self.db.add(mapping)
                 self.db.flush()
                 mapping_by_source_name[source_name] = mapping
-            elif not bool(mapping.is_admin_touched):
+            elif not (bool(mapping.is_admin_touched) and not bool(mapping.is_enabled)):
                 next_is_enabled = source_name in public_candidate_source_counts
                 if bool(mapping.is_enabled) != next_is_enabled:
                     visibility_source_names.add(source_name)
                     mapping.is_enabled = next_is_enabled
+            elif bool(mapping.is_admin_touched) and not bool(mapping.is_enabled):
+                mapping.is_enabled = False
 
         for source_name, mapping in mapping_by_source_name.items():
             normalized_source_name = normalize_designer_text(source_name)
@@ -229,12 +309,19 @@ class DesignerCatalogSyncService:
         self.db.flush()
 
         if sync_product_links:
-            products = (
+            products_query = (
                 self.db.query(Product)
                 .options(joinedload(Product.primary_listing), joinedload(Product.presentation), joinedload(Product.designer))
                 .filter(Product.lifecycle_status == "active")
-                .all()
             )
+            if product_link_source_brands is not None:
+                normalized_names = {normalize_designer_text(name).lower() for name in product_link_source_brands if normalize_designer_text(name)}
+                products_query = (
+                    products_query.join(ProductListing, ProductListing.id == Product.primary_listing_id)
+                    .outerjoin(ProductPresentation, ProductPresentation.product_id == Product.id)
+                    .filter(func.lower(func.coalesce(ProductPresentation.brand_override_name, ProductListing.source_designer_raw)).in_(normalized_names))
+                )
+            products = products_query.all()
             for product in products:
                 listing = product.primary_listing
                 desired_designer_id: int | None = None
@@ -269,6 +356,8 @@ class DesignerCatalogSyncService:
                 if int(product.designer_id or 0) != int(desired_designer_id or 0):
                     product.designer_id = desired_designer_id
 
+            # Products linked to manually disabled brands remain detached.
+
         self.db.flush()
 
         for source_name, mapping in list(mapping_by_source_name.items()):
@@ -297,9 +386,7 @@ class DesignerCatalogSyncService:
         for designer_id, designer in list(designers_by_id.items()):
             if str(designer.origin_kind or "manual") == "manual":
                 continue
-            if bool(designer.is_admin_touched):
-                continue
-            if designer_id in referenced_designer_ids:
+            if designer_id in referenced_designer_ids or bool(designer.is_admin_touched):
                 continue
             self.db.delete(designer)
             designers_by_id.pop(designer_id, None)
@@ -315,7 +402,7 @@ class DesignerCatalogSyncService:
                 ignored_keys={
                     mapping.source_name
                     for mapping in mappings
-                    if bool(mapping.is_admin_touched)
+                    if bool(mapping.is_admin_touched) and not bool(mapping.is_enabled)
                 },
                 emit_reappearance=True,
             )

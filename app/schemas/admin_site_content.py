@@ -16,7 +16,7 @@ class AdminSiteAboutUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     text: str = ""
-    photo_asset_ids: list[int] = Field(default_factory=list)
+    photo_asset_ids: list[int] = Field(default_factory=list, max_length=10)
 
 
 class AdminSiteQuestionItemResponse(BaseModel):

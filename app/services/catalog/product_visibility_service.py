@@ -72,8 +72,6 @@ class ProductVisibilityService:
                 changed_product_ids.append(int(product.id))
         self.db.flush()
         if changed_product_ids:
-            # Публичность товаров изменилась — счётчики по брендам в кэше
-            # состояния витрины больше не действительны.
             state_cache().invalidate()
         return changed_product_ids
 

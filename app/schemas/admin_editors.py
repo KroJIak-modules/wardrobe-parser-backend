@@ -73,8 +73,8 @@ class AdminDesignerEditorSourceRow(BaseModel):
     source_public_product_count: int = Field(default=0, ge=0)
     designer_name: str = Field(default="")
     include_in_designers: bool = False
-    # Состояние бренда меняли вручную: автоматическое правило «0 товаров —
-    # выключить» его больше не трогает.
+    # True — администратор вручную выключил бренд; только такое состояние
+    # имеет приоритет над автоматическим правилом доступности.
     is_admin_touched: bool = False
     is_new: bool = False
     is_again: bool = False
@@ -116,6 +116,8 @@ class AdminDesignerEditorPayload(BaseModel):
 
     rows: list[AdminDesignerEditorSourceRow] = Field(default_factory=list)
     designers: list[AdminDesignerEditorDesigner] = Field(default_factory=list)
+    # Set for targeted reset responses; other rows are omitted to keep the
+    # reset request bounded by brands connected to this designer.
 
 
 class AdminFilterAssignmentRebuildStatus(BaseModel):

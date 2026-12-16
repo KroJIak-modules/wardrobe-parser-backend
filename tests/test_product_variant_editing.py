@@ -70,6 +70,24 @@ def test_product_payload_marks_personal_manual_product_without_sync_binding() ->
         db.close()
 
 
+def test_missing_weight_products_return_visible_uploaded_photo() -> None:
+    db = SessionLocal()
+    try:
+        asset_id = _create_image_asset_id(db, uuid4().hex)
+        product_id = ProductWriteService(db).create_manual_product({
+            "title": "Weight image test", "designer_name": "Weight image brand",
+            "gender": "unisex", "availability_mode": "by_order", "visibility_status": "visible",
+            "orderability_status": "orderable", "variants": [{"title": "Default", "price": 100, "currency": "USD", "available": True}],
+            "manual_image_asset_ids": [asset_id],
+        })
+        rows = WeightRuleService(db).list_missing_weight_products(limit=500)
+        product = next(item for item in rows if item.id == product_id)
+        assert product.image_url == f"/api/v1/products/images/{asset_id}"
+    finally:
+        db.rollback()
+        db.close()
+
+
 def test_manual_product_creation_creates_source_brand_mapping_and_catalog_designer() -> None:
     db = SessionLocal()
     brand = f"ZZ TEST MANUAL BRAND {uuid4().hex[:12]}"

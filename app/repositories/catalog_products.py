@@ -500,6 +500,18 @@ class CatalogProductRepository:
             .all()
         )
 
+    def list_dedup_skus(self, *, product_ids: Iterable[int]) -> list:
+        ids = sorted({int(product_id) for product_id in product_ids if int(product_id) > 0})
+        if not ids:
+            return []
+        return (
+            self.session.query(ProductListingMember.product_id, ProductListing.source_id, ProductListingVariant.sku)
+            .join(ProductListing, ProductListing.id == ProductListingMember.listing_id)
+            .join(ProductListingVariant, ProductListingVariant.listing_id == ProductListing.id)
+            .filter(ProductListingMember.product_id.in_(ids), ProductListingVariant.sku.isnot(None))
+            .all()
+        )
+
     def list_dedup_candidate_rows(self, *, product_ids: Iterable[int] | None = None) -> list:
         from app.services.catalog.public_product_policy import effective_public_orderability_expression
 
@@ -566,6 +578,7 @@ class CatalogProductRepository:
             self.session.query(
                 Product.id.label("product_id"),
                 Product.visibility_status.label("visibility_status"),
+                Product.site_sort_price_rub.label("site_sort_price_rub"),
                 ProductPresentation.title_override.label("title_override"),
                 Designer.name.label("designer_name"),
                 ProductListing.id.label("listing_id"),
@@ -573,6 +586,7 @@ class CatalogProductRepository:
                 ProductListing.url.label("url"),
                 ProductListing.source_title.label("source_title"),
                 ProductListing.source_designer_raw.label("source_designer_raw"),
+                Source.name.label("source_name"),
                 SourceSetting.show_images.label("show_images"),
                 first_image_sq.c.image_url.label("image_url"),
                 first_priced_variant_sq.c.price_amount.label("variant_price_amount"),

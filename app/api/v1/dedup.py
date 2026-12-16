@@ -143,8 +143,9 @@ def list_dedup_decisions(
     repo = service.decisions
     product_query = ProductQueryService(db)
     items: list[dict] = []
-    total = repo.count_decisions(action=action)
-    decisions = repo.list_decisions(limit=limit + 1, offset=offset, action=action, sort=sort)
+    normalized_action = "keep" if action in {"keep_left", "keep_right"} else action
+    total = repo.count_decisions(action=normalized_action)
+    decisions = repo.list_decisions(limit=limit + 1, offset=offset, action=normalized_action, sort=sort)
     has_more = len(decisions) > limit
     decision_rows = decisions[:limit]
     product_ids: set[int] = set()

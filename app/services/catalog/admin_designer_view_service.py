@@ -29,8 +29,10 @@ class AdminDesignerViewService:
         payload = copy.deepcopy(payload)
         rows = payload.get("rows") if isinstance(payload, dict) else None
         designers = payload.get("designers") if isinstance(payload, dict) else None
-        if not isinstance(rows, list) or not isinstance(designers, list):
+        if not isinstance(rows, list):
             return payload
+        if not isinstance(designers, list):
+            designers = []
 
         viewed_source_names = self.views.filter_viewed_source_names(admin_user_id=self.admin_user_id)
         designer_viewed_at = self.views.list_designer_viewed_at(admin_user_id=self.admin_user_id)

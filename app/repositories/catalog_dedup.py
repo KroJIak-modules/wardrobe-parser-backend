@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from sqlalchemy import delete as sa_delete, func, or_
+from sqlalchemy import case, delete as sa_delete, func, or_
 from sqlalchemy.orm import Session, aliased, joinedload
 
 from app.models import Product, ProductListing, ProductDedupCandidate, ProductDedupDecision, ProductDedupDecisionMember, SourceSetting
@@ -157,14 +157,17 @@ class CatalogDedupRepository:
     ) -> list[ProductDedupDecision]:
         query = self.session.query(ProductDedupDecision).options(joinedload(ProductDedupDecision.members))
         normalized_action = str(action or "").strip().lower()
-        if normalized_action:
+        if normalized_action == "keep":
+            # «Оставлен один» — это и левый, и правый: админ разницы не видит.
+            query = query.filter(ProductDedupDecision.decision_kind.in_(("keep_left", "keep_right")))
+        elif normalized_action:
             query = query.filter(ProductDedupDecision.decision_kind == normalized_action)
         normalized_sort = str(sort or "new").strip().lower()
         if normalized_sort == "old":
             query = query.order_by(ProductDedupDecision.id.asc())
         elif normalized_sort == "action":
             query = query.order_by(
-                ProductDedupDecision.decision_kind.asc(),
+                self._decision_action_group_expression().asc(),
                 ProductDedupDecision.id.desc(),
             )
         else:
@@ -176,10 +179,23 @@ class CatalogDedupRepository:
             .all()
         )
 
+    @staticmethod
+    def _decision_action_group_expression():
+        """Группа решения для сортировки: оставленный товар — одна группа."""
+        return case(
+            (
+                ProductDedupDecision.decision_kind.in_(("keep_left", "keep_right")),
+                "keep",
+            ),
+            else_=ProductDedupDecision.decision_kind,
+        )
+
     def count_decisions(self, *, action: str | None = None) -> int:
         query = self.session.query(ProductDedupDecision.id)
         normalized_action = str(action or "").strip().lower()
-        if normalized_action:
+        if normalized_action == "keep":
+            query = query.filter(ProductDedupDecision.decision_kind.in_(("keep_left", "keep_right")))
+        elif normalized_action:
             query = query.filter(ProductDedupDecision.decision_kind == normalized_action)
         return int(query.count())
 

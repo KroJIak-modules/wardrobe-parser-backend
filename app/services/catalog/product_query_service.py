@@ -1512,14 +1512,21 @@ class ProductQueryService:
                 if primary_listing is not None and self._is_business_source_listing(primary_listing)
                 else None
             ),
+            "source_name": (
+                str(getattr(getattr(primary_listing, "source", None), "name", "") or "") or None
+                if primary_listing is not None and self._is_business_source_listing(primary_listing)
+                else None
+            ),
             "price_summary": price_summary,
             "visibility_status": str(product.visibility_status),
+            "site_sort_price_rub": float(product.site_sort_price_rub) if product.site_sort_price_rub is not None else None,
             "orderability_status": effective_orderability_status,
             "status_reason": effective_status_reason,
             "effective_weight_grams": self._effective_weight_grams(product, primary_listing),
             "image_urls": image_urls,
             "image_ids": [],
             "image_count": len(image_urls),
+            "internal_category_name": (self._matched_filter_labels(product) or [None])[0],
             "listings": [
                 {
                     "id": int(listing.id),

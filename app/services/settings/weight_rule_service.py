@@ -6,11 +6,11 @@ from dataclasses import dataclass
 import logging
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, or_
+from sqlalchemy import String, case, cast, func, literal, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Filter, Product, ProductFilterAssignment, ProductListing, Source
+from app.models import Filter, Product, ProductFilterAssignment, ProductListing, ProductListingGalleryImage, ProductListingImage, Source, SourceSetting
 from app.repositories.catalog_filter_assignments import CatalogFilterAssignmentRepository
 from app.repositories import CatalogWeightRuleRepository
 from app.schemas.admin_settings import (
@@ -449,10 +449,20 @@ class WeightRuleService:
 
         safe_limit = max(1, min(limit, 5000))
         safe_offset = max(0, int(offset))
+        gallery_scope = self.db.query(ProductListingGalleryImage.id).filter(ProductListingGalleryImage.product_id == Product.id, ProductListingGalleryImage.listing_id == ProductListing.id).correlate(Product, ProductListing).exists()
+        gallery_image = (self.db.query(case((ProductListingGalleryImage.image_asset_id.is_not(None), func.concat(literal("/api/v1/products/images/"), cast(ProductListingGalleryImage.image_asset_id, String))), else_=ProductListingImage.url))
+            .select_from(ProductListingGalleryImage)
+            .outerjoin(ProductListingImage, ProductListingImage.id == ProductListingGalleryImage.listing_image_id)
+            .filter(ProductListingGalleryImage.product_id == Product.id, ProductListingGalleryImage.listing_id == ProductListing.id, ProductListingGalleryImage.is_hidden.is_(False))
+            .filter(or_(ProductListingGalleryImage.image_asset_id.is_not(None), func.coalesce(SourceSetting.show_images, True).is_(True)))
+            .order_by(ProductListingGalleryImage.position, ProductListingGalleryImage.id).limit(1).correlate(Product, ProductListing, SourceSetting).scalar_subquery())
+        source_image = (self.db.query(ProductListingImage.url).filter(ProductListingImage.listing_id == ProductListing.id).order_by(ProductListingImage.position, ProductListingImage.id).limit(1).correlate(ProductListing).scalar_subquery())
+        first_image = case((gallery_scope, gallery_image), (func.coalesce(SourceSetting.show_images, True).is_(True), source_image), else_=None)
         rows = (
-            self.db.query(Product, ProductListing, Source)
+            self.db.query(Product, ProductListing, Source, first_image)
             .join(Product.primary_listing)
             .join(Source, Source.id == ProductListing.source_id)
+            .outerjoin(SourceSetting, SourceSetting.source_id == Source.id)
             .filter(Product.lifecycle_status == "active")
             .filter((Product.manual_weight_grams.is_(None)) | (Product.manual_weight_grams <= 0))
             .filter((ProductListing.source_weight_grams.is_(None)) | (ProductListing.source_weight_grams <= 0))
@@ -469,8 +479,9 @@ class WeightRuleService:
                 url=(str(listing.url) if str(listing.ingest_mode or "") != "manual" else ""),
                 source_id=(int(source.id) if str(listing.ingest_mode or "") != "manual" else None),
                 source_name=(str(source.name) if str(listing.ingest_mode or "") != "manual" else None),
+                image_url=image_url,
             )
-            for product, listing, source in rows
+            for product, listing, source, image_url in rows
             if not ProductIngestService._weight_is_not_required_for_listing(listing=product.primary_listing or listing)
         ]
 

@@ -77,27 +77,52 @@ class DedupServiceV2:
         return self._designer_alias_map().get(source_name, source_name)
 
     def _blocking_keys(self, payload: dict) -> set[tuple[str, str]]:
-        designer_key = self._designer_key(payload) or "__unknown__"
+        category_group = str(payload.get("category_group") or "").strip()
+        if not category_group:
+            return set()
         title_norm = self._norm(payload.get("title"))
         tokens = self._title_tokens(title_norm)
         keys: set[tuple[str, str]] = set()
+        keys.add((f"{category_group}:exact-title", title_norm))
         if tokens:
             for token in tokens[:3]:
-                keys.add((designer_key, token))
-            keys.add((designer_key, title_norm[:10]))
+                keys.add((f"{category_group}:title-token", token))
+            keys.add((f"{category_group}:title-prefix", title_norm[:10]))
             if len(tokens) > 1:
-                keys.add((designer_key, f"{tokens[0]} {tokens[1]}"))
+                keys.add((f"{category_group}:title-pair", f"{tokens[0]} {tokens[1]}"))
         elif title_norm:
-            keys.add((designer_key, title_norm[:10]))
+            keys.add((f"{category_group}:title-prefix", title_norm[:10]))
         else:
-            keys.add((designer_key, f"id:{int(payload['id'])}"))
+            keys.add((f"{category_group}:product", f"id:{int(payload['id'])}"))
         return keys
+
+    def _attach_candidate_skus(self, payloads: list[dict]) -> None:
+        by_id = {int(payload["id"]): payload for payload in payloads}
+        for product_id, source_id, sku in self.products.list_dedup_skus(product_ids=by_id):
+            normalized = str(sku or "").strip().casefold()
+            if len(normalized) >= 5:
+                by_id[int(product_id)].setdefault("_skus", set()).add((int(source_id), normalized))
 
     @staticmethod
     def _candidate_price(value: Decimal | float | int | None) -> float | None:
         if value is None:
             return None
         return float(value)
+
+    def _category_info_by_product_ids(
+        self,
+        product_ids: Iterable[int] | None = None,
+    ) -> dict[int, dict[str, str]]:
+        """Категория и раздел; совместимость с простыми repository doubles."""
+        get_info = getattr(self.category_groups, "category_info_by_product_ids", None)
+        if callable(get_info):
+            return get_info(product_ids)
+        get_groups = getattr(self.category_groups, "group_slug_by_product_ids", None)
+        groups = get_groups(product_ids) if callable(get_groups) else {}
+        return {
+            int(product_id): {"slug": str(group), "label": str(group), "group": str(group)}
+            for product_id, group in groups.items()
+        }
 
     @staticmethod
     def _source_price_summary_for_listing(listing) -> dict[str, Any] | None:
@@ -155,7 +180,12 @@ class DedupServiceV2:
             "representative_source_ref_id": None,
         }
 
-    def _candidate_payload_from_row(self, row, *, category_group: str | None = None) -> dict:
+    def _candidate_payload_from_row(
+        self,
+        row,
+        *,
+        category: dict[str, str] | None = None,
+    ) -> dict:
         variant_price = self._candidate_price(getattr(row, "variant_price_amount", None))
         image_url = str(getattr(row, "image_url", "") or "").strip()
         show_images = bool(getattr(row, "show_images", True))
@@ -164,25 +194,44 @@ class DedupServiceV2:
         source_designer_name = str(getattr(row, "source_designer_raw", "") or "").strip() or None
         designer_name = str(getattr(row, "designer_name", "") or "").strip() or None
         ingest_mode = str(getattr(row, "ingest_mode", "") or "").strip().lower()
+        price_summary = self._row_price_summary(
+            price=variant_price,
+            currency=str(getattr(row, "variant_currency_code", "") or "").upper() or None,
+        )
+        self._fill_site_price(price_summary, getattr(row, "site_sort_price_rub", None))
         return {
             "id": int(getattr(row, "product_id")),
             "title": title_override or source_title or f"Товар {int(getattr(row, 'product_id'))}",
             "designer_name": designer_name,
             "source_designer_name": source_designer_name,
             "display_designer_name": designer_name or source_designer_name,
-            "category_group": category_group,
+            "category_group": (category or {}).get("group"),
+            "internal_category_name": (category or {}).get("label"),
+            "source_name": str(getattr(row, "source_name", "") or "").strip() or None,
             "url": (str(getattr(row, "url", "") or "").strip() or None) if ingest_mode != "manual" else None,
-            "price_summary": self._row_price_summary(
-                price=variant_price,
-                currency=str(getattr(row, "variant_currency_code", "") or "").upper() or None,
-            ),
+            "price_summary": price_summary,
+            "site_sort_price_rub": self._candidate_price(getattr(row, "site_sort_price_rub", None)),
             "visibility_status": str(getattr(row, "visibility_status", "") or "visible"),
             "image_urls": [image_url] if image_url and show_images else [],
             "image_ids": [],
             "image_count": 1 if image_url and show_images else 0,
         }
 
-    def _candidate_payload_from_product(self, product: Product) -> dict:
+    @staticmethod
+    def _fill_site_price(price_summary: dict[str, Any] | None, site_sort_price_rub: object) -> None:
+        """Дописать цену витрины в рублях в сводку цен."""
+        if price_summary is None:
+            return
+        price = DedupServiceV2._candidate_price(site_sort_price_rub)  # type: ignore[arg-type]
+        price_summary["final_display_price"] = price
+        price_summary["final_currency"] = "RUB" if price is not None else None
+
+    def _candidate_payload_from_product(
+        self,
+        product: Product,
+        *,
+        category: dict[str, str] | None = None,
+    ) -> dict:
         listing = getattr(product, "primary_listing", None)
         designer_name = str(getattr(getattr(product, "designer", None), "name", "") or "").strip() or None
         source_designer_name = str(getattr(listing, "source_designer_raw", "") or "").strip() or None
@@ -192,33 +241,64 @@ class DedupServiceV2:
         ingest_mode = str(getattr(listing, "ingest_mode", "") or "").strip().lower()
         image_url = ""
         show_images = True
+        source_name = None
         if listing is not None:
             source_setting = getattr(getattr(listing, "source", None), "setting", None)
             show_images = bool(getattr(source_setting, "show_images", True))
+            source_name = str(getattr(getattr(listing, "source", None), "name", "") or "").strip() or None
             listing_images = list(getattr(listing, "images", []) or [])
             if listing_images:
                 listing_images.sort(key=lambda item: (int(getattr(item, "position", 0)), int(getattr(item, "id", 0))))
                 image_url = str(getattr(listing_images[0], "url", "") or "").strip()
+        price_summary = self._source_price_summary_for_listing(listing)
+        self._fill_site_price(price_summary, getattr(product, "site_sort_price_rub", None))
         return {
             "id": int(product.id),
             "title": title_override or source_title or f"Товар {int(product.id)}",
             "designer_name": designer_name,
             "source_designer_name": source_designer_name,
             "display_designer_name": designer_name or source_designer_name,
-            "category_group": None,
+            "category_group": (category or {}).get("group"),
+            "internal_category_name": (category or {}).get("label"),
+            "source_name": source_name,
             "url": (str(getattr(listing, "url", "") or "").strip() or None) if listing is not None and ingest_mode != "manual" else None,
-            "price_summary": self._source_price_summary_for_listing(listing),
+            "price_summary": price_summary,
+            "site_sort_price_rub": self._candidate_price(getattr(product, "site_sort_price_rub", None)),
             "visibility_status": str(getattr(product, "visibility_status", "") or "visible"),
             "image_urls": [image_url] if image_url and show_images else [],
             "image_ids": [],
             "image_count": 1 if image_url and show_images else 0,
         }
 
+    def _designer_similarity(self, left: dict, right: dict) -> tuple[float, str]:
+        left_name = self._designer_key(left)
+        right_name = self._designer_key(right)
+        if not left_name or not right_name:
+            return 0.0, ""
+        if left_name == right_name:
+            return 1.0, "exact"
+        similarity = SequenceMatcher(None, left_name, right_name).ratio()
+        left_tokens = set(self._title_tokens(left_name))
+        right_tokens = set(self._title_tokens(right_name))
+        if left_tokens and right_tokens:
+            similarity = max(similarity, len(left_tokens & right_tokens) / len(left_tokens | right_tokens))
+            if min(len(left_tokens), len(right_tokens)) >= 2 and (left_tokens <= right_tokens or right_tokens <= left_tokens):
+                similarity = max(similarity, 0.78)
+        return similarity, "similar"
+
     def _candidate_score(self, left: dict, right: dict) -> tuple[float, list[str]]:
         left_title = self._norm(left.get("title"))
         right_title = self._norm(right.get("title"))
         if not left_title or not right_title:
             return 0.0, []
+        shared_skus = set(left.get("_skus", ())) & set(right.get("_skus", ()))
+        char_similarity = SequenceMatcher(None, left_title, right_title).ratio()
+        # SKU is meaningful only within the same source. Two shared variant
+        # codes and some title resemblance are stronger evidence than a brand
+        # mapping or a possibly incorrect category assignment.
+        if len(shared_skus) >= 2 and char_similarity >= 0.5:
+            sku_score = 0.84 + 0.10 * char_similarity + 0.05 * min(len(shared_skus) / 5, 1)
+            return min(sku_score, 0.99), ["shared_skus"]
         # Раздел товара: юбка и футболка в пару не попадают, а две рубашки
         # из разных источников — попадают.
         left_group = str(left.get("category_group") or "").strip()
@@ -230,25 +310,31 @@ class DedupServiceV2:
         shared_tokens = left_tokens & right_tokens
         left_designer = self._designer_key(left)
         right_designer = self._designer_key(right)
-        if left_designer and right_designer and left_designer != right_designer:
-            return 0.0, []
+        designer_similarity, _ = self._designer_similarity(left, right)
         max_title_length = max(len(left_title), len(right_title))
-        if abs(len(left_title) - len(right_title)) > max(8, int(max_title_length * 0.45)):
+        if abs(len(left_title) - len(right_title)) > max(12, int(max_title_length * 0.60)):
             return 0.0, []
-        if not shared_tokens and left_title != right_title and left_title[:8] != right_title[:8]:
+        if len(shared_tokens) < 2 and left_title != right_title and left_title[:8] != right_title[:8]:
             return 0.0, []
-        ratio = SequenceMatcher(None, left_title, right_title).ratio()
+        token_similarity = len(shared_tokens) / len(left_tokens | right_tokens) if left_tokens | right_tokens else 0.0
+        ratio = 0.68 * char_similarity + 0.32 * token_similarity
         reasons: list[str] = []
-        if ratio >= 0.9:
+        if char_similarity >= 0.97 and token_similarity >= 0.8:
             reasons.append("same_title")
-        elif ratio >= 0.75:
+        elif ratio >= 0.72:
             reasons.append("close_title")
-        if left_designer and left_designer == right_designer:
+        if left_designer and right_designer and left_designer == right_designer:
             reasons.append("same_designer")
-            ratio += 0.1
-        if shared_tokens:
+        elif designer_similarity >= 0.78:
+            reasons.append("similar_designer")
+            ratio -= 0.025
+        elif left_designer and right_designer:
+            # Distinct known designer names are not an absolute veto, but
+            # identical product titles across unrelated labels are a common
+            # false positive. Let exceptionally close titles still surface.
+            ratio -= 0.18
+        if token_similarity >= 0.5:
             reasons.append("shared_tokens")
-            ratio += min(0.08, 0.02 * len(shared_tokens))
         return min(ratio, 0.99), reasons
 
     @staticmethod
@@ -306,12 +392,37 @@ class DedupServiceV2:
             for block_key in self._blocking_keys(payload):
                 block_map[block_key].append(payload)
 
+        sku_blocks: dict[tuple[int, str], list[int]] = defaultdict(list)
+        for payload in payloads:
+            for sku in payload.get("_skus", ()):
+                sku_blocks[sku].append(int(payload["id"]))
+        for ids in sku_blocks.values():
+            ids = sorted(set(ids))
+            if len(ids) <= 200:
+                for index, left_id in enumerate(ids):
+                    candidate_pairs.update((left_id, right_id) for right_id in ids[index + 1:])
+
         for bucket in block_map.values():
             if len(bucket) < 2:
                 continue
-            for index, left in enumerate(bucket):
+            ordered_bucket = sorted(bucket, key=lambda item: int(item["id"]))
+            if len(ordered_bucket) > 200:
+                designer_counts = defaultdict(int)
+                for item in ordered_bucket:
+                    designer_key = self._designer_key(item)
+                    designer_counts[designer_key] += 1
+                selective_keys = [key for key, count in designer_counts.items() if count <= 200]
+                if selective_keys:
+                    ordered_bucket = [item for item in ordered_bucket if self._designer_key(item) in selective_keys]
+                else:
+                    # Avoid a quadratic block from a generic title token
+                    # (e.g. "shirt") spanning a single large brand catalog.
+                    continue
+            if len(ordered_bucket) > 200:
+                continue
+            for index, left in enumerate(ordered_bucket):
                 left_id = int(left["id"])
-                for right in bucket[index + 1 :]:
+                for right in ordered_bucket[index + 1 :]:
                     right_id = int(right["id"])
                     if left_id == right_id:
                         continue
@@ -328,7 +439,7 @@ class DedupServiceV2:
             if left is None or right is None:
                 continue
             score, reasons = self._candidate_score(left, right)
-            if score < 0.75:
+            if score < 0.84:
                 continue
             candidates.append(
                 {
@@ -354,14 +465,15 @@ class DedupServiceV2:
         if len(ids) < 2:
             return
         rows = self.products.list_dedup_candidate_rows(product_ids=ids)
-        category_groups = self.category_groups.group_slug_by_product_ids(ids)
+        categories = self._category_info_by_product_ids(ids)
         payloads = [
             self._candidate_payload_from_row(
                 row,
-                category_group=category_groups.get(int(getattr(row, "product_id", 0) or 0)),
+                category=categories.get(int(getattr(row, "product_id", 0) or 0)),
             )
             for row in rows
         ]
+        self._attach_candidate_skus(payloads)
         targets = set(product_ids)
         for candidate in self._compute_candidate_rows_from_payloads(payloads):
             if candidate["left_product_id"] not in targets and candidate["right_product_id"] not in targets:
@@ -385,8 +497,12 @@ class DedupServiceV2:
             }
         )
         products = self.products.list_products_for_dedup_by_ids(product_ids)
+        categories = self._category_info_by_product_ids(product_ids)
         payloads_by_id = {
-            int(product.id): self._candidate_payload_from_product(product)
+            int(product.id): self._candidate_payload_from_product(
+                product,
+                category=categories.get(int(product.id)),
+            )
             for product in products
         }
         items: list[dict] = []
@@ -431,15 +547,16 @@ class DedupServiceV2:
     def scan_and_replace_candidates(self) -> int:
         payloads: list[dict] = []
         rows = self.products.list_dedup_candidate_rows()
-        category_groups = self.category_groups.group_slug_by_product_ids()
+        categories = self._category_info_by_product_ids()
         for row in rows:
             payload = self._candidate_payload_from_row(
                 row,
-                category_group=category_groups.get(int(getattr(row, "product_id", 0) or 0)),
+                category=categories.get(int(getattr(row, "product_id", 0) or 0)),
             )
             if payload.get("visibility_status") == "hidden":
                 continue
             payloads.append(payload)
+        self._attach_candidate_skus(payloads)
         candidates = self._compute_candidate_rows_from_payloads(payloads)
         serialized = [
             self._serialize_candidate_snapshot(

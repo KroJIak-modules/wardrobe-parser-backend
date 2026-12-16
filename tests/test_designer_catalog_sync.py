@@ -7,7 +7,7 @@ from uuid import uuid4
 import app.api.v1.auth as auth_module
 from app.core.database import SessionLocal
 from app.main import app
-from app.models import CatalogPresenceState, Designer, DesignerSourceName, Product, ProductListing, ProductListingImage, ProductListingMember, Source, SourceSetting
+from app.models import CatalogPresenceState, Designer, DesignerSourceName, Product, ProductListing, ProductListingImage, ProductListingMember, ProductListingVariant, Source, SourceSetting
 from app.services.catalog.admin_editor_service import AdminEditorService
 from app.services.catalog.designer_catalog_sync_service import DesignerCatalogSyncService
 from app.services.catalog.product_visibility_service import ProductVisibilityService
@@ -193,6 +193,25 @@ def test_delete_designer_unlinks_source_brands_and_restores_their_auto_designer(
         db.close()
 
 
+def test_targeted_reconcile_does_not_relink_unrelated_products() -> None:
+    db = SessionLocal()
+    try:
+        source = _create_source(db, key=f"targeted-reconcile-{uuid4().hex[:8]}")
+        first, _ = _create_sync_product(db, source=source, brand="ZZ Targeted One", suffix="one")
+        second, _ = _create_sync_product(db, source=source, brand="ZZ Targeted Two", suffix="two")
+        sync = DesignerCatalogSyncService(db)
+        sync.reconcile(sync_product_links=True)
+        first.designer_id = None
+        second.designer_id = None
+        db.flush()
+        sync.reconcile(sync_product_links=True, product_link_source_brands={"ZZ Targeted One"})
+        assert first.designer_id is not None
+        assert second.designer_id is None
+    finally:
+        db.rollback()
+        db.close()
+
+
 def test_real_designer_brand_disappearance_and_return_produces_again() -> None:
     from app.repositories.catalog_again import AdminAgainViewRepository
     from app.services.catalog.admin_designer_view_service import AdminDesignerViewService
@@ -368,7 +387,7 @@ def test_brand_visibility_preserves_manual_hidden_products() -> None:
     try:
         source = _create_source(db, key="source-brand-visibility")
         brand = "ZZ TEST Brand Visibility"
-        automatic_product, _ = _create_sync_product(db, source=source, brand=brand, suffix="automatic")
+        automatic_product, automatic_listing = _create_sync_product(db, source=source, brand=brand, suffix="automatic")
         manual_product, _ = _create_sync_product(db, source=source, brand=brand, suffix="manual")
         manual_product.is_manually_hidden = True
         sync = DesignerCatalogSyncService(db)
@@ -380,6 +399,9 @@ def test_brand_visibility_preserves_manual_hidden_products() -> None:
         assert db.query(Product).filter(Product.id == int(manual_product.id)).one().visibility_status == "hidden"
 
         AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=True)
+        automatic_listing.orderability_status = "orderable"
+        db.flush()
+        ProductVisibilityService(db).refresh_product_ids([int(automatic_product.id)])
         db.expire_all()
         assert db.query(Product).filter(Product.id == int(automatic_product.id)).one().visibility_status == "visible"
         assert db.query(Product).filter(Product.id == int(manual_product.id)).one().visibility_status == "hidden"
@@ -424,13 +446,17 @@ def test_product_write_manual_visibility_is_preserved_across_brand_toggle() -> N
     try:
         source = _create_source(db, key="source-product-write-visibility")
         brand = "ZZ TEST Product Write Visibility"
-        product, _ = _create_sync_product(db, source=source, brand=brand, suffix="product-write")
+        product, listing = _create_sync_product(db, source=source, brand=brand, suffix="product-write")
+        db.add(ProductListingVariant(listing_id=listing.id, position=0, title="One size", price_amount=100, currency_code="RUB", pricing_mode="fixed_final_rub"))
         sync = DesignerCatalogSyncService(db)
         sync.reconcile(sync_product_links=True)
 
         ProductWriteService(db).update_product(product_id=int(product.id), payload={"visibility_status": "hidden"})
         AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=False)
         AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=True)
+        listing.orderability_status = "orderable"
+        db.flush()
+        ProductVisibilityService(db).refresh_product_ids([int(product.id)])
         db.expire_all()
 
         restored = db.query(Product).filter(Product.id == int(product.id)).one()
@@ -454,7 +480,7 @@ def test_manually_disabled_designer_stays_disabled_when_products_return() -> Non
     try:
         source = _create_source(db, key="source-manual-disable")
         brand = "ZZ TEST Manual Disable"
-        _, listing = _create_sync_product(db, source=source, brand=brand, suffix="manual-disable")
+        product, listing = _create_sync_product(db, source=source, brand=brand, suffix="manual-disable")
         sync = DesignerCatalogSyncService(db)
 
         sync.reconcile(sync_product_links=True, track_reappearance=True)
@@ -462,16 +488,36 @@ def test_manually_disabled_designer_stays_disabled_when_products_return() -> Non
         assert mapping.is_enabled is True
         assert mapping.is_admin_touched is False
 
+        # Ручное включение не блокирует правило «0 публичных товаров — выключить».
+        AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=True)
+        assert mapping.is_admin_touched is False
+        listing.orderability_status = "unavailable"
+        sync.reconcile(sync_product_links=True)
+        assert mapping.is_enabled is False
+        assert mapping.is_admin_touched is False
+
         AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=False)
         db.flush()
         assert mapping.is_enabled is False
         assert mapping.is_admin_touched is True
+        product = db.query(Product).join(ProductListing, ProductListing.id == Product.primary_listing_id).filter(ProductListing.source_id == int(source.id)).one()
+        assert product.designer_id is not None
 
-        # Товары закончились: правило «0 товаров — выключить» и так сработало.
+        # Explicitly включили — ручной запрет снят, товары возвращаются к дизайнеру.
+        AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=True)
+        listing.orderability_status = "orderable"
+        ProductVisibilityService(db).refresh_product_ids([int(product.id)])
+        assert mapping.is_admin_touched is False
+        assert product.designer_id == mapping.designer_id
+
+        # Включение при нуле товаров остаётся под автоматическим правилом.
         listing.orderability_status = "unavailable"
         sync.reconcile(sync_product_links=True, track_reappearance=True)
         assert mapping.is_enabled is False
+        assert mapping.is_admin_touched is False
 
+        # Явное ручное выключение сохраняется при возвращении товара.
+        AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=False)
         # Товары снова появились: ручное выключение всё ещё главнее.
         listing.orderability_status = "orderable"
         sync.reconcile(sync_product_links=True, track_reappearance=True)
@@ -559,6 +605,33 @@ def test_reset_designer_manual_state_returns_brand_to_automatic_rule() -> None:
         db.close()
 
 
+def test_reset_designer_manual_state_does_not_run_catalog_wide_reconcile(monkeypatch) -> None:
+    db = SessionLocal()
+    try:
+        source = _create_source(db, key="source-fast-reset")
+        brand = "ZZ TEST Fast Reset"
+        _create_sync_product(db, source=source, brand=brand, suffix="fast-reset")
+        DesignerCatalogSyncService(db).reconcile(sync_product_links=True)
+        mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).one()
+        designer = db.query(Designer).filter(Designer.name == brand).one()
+        AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=False)
+
+        monkeypatch.setattr(
+            DesignerCatalogSyncService,
+            "reconcile",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("reset must not reconcile the entire catalog")),
+        )
+        result = AdminEditorService(db).reset_designer_manual_state(designer_id=int(designer.id))
+
+        assert result["rows"][0]["source_brand"] == brand
+        assert result["rows"][0]["include_in_designers"] is True
+        assert mapping.is_enabled is True
+        assert mapping.is_admin_touched is False
+    finally:
+        db.rollback()
+        db.close()
+
+
 def test_source_enabled_patch_updates_case_variant_mappings(monkeypatch) -> None:
     db = SessionLocal()
     try:
@@ -588,8 +661,8 @@ def test_source_enabled_patch_updates_case_variant_mappings(monkeypatch) -> None
         assert result == {"source_brand": "ZZ TEST Case Brand", "include_in_designers": True}
         assert first.is_enabled is True
         assert second.is_enabled is True
-        assert first.is_admin_touched is True
-        assert second.is_admin_touched is True
+        assert first.is_admin_touched is False
+        assert second.is_admin_touched is False
     finally:
         db.rollback()
         db.close()
@@ -611,6 +684,16 @@ def test_source_enabled_patch_updates_only_the_target_mapping(monkeypatch) -> No
         assert result == {"source_brand": brand, "include_in_designers": False}
         assert mapping.is_enabled is False
         assert mapping.is_admin_touched is True
+
+        AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=True)
+        assert mapping.is_enabled is True
+        assert mapping.is_admin_touched is False
+        listing = db.query(ProductListing).filter(ProductListing.source_id == int(source.id)).one()
+        monkeypatch.undo()
+        listing.orderability_status = "unavailable"
+        sync.reconcile(sync_product_links=True)
+        assert mapping.is_enabled is False
+        assert mapping.is_admin_touched is False
     finally:
         db.rollback()
         db.close()
@@ -792,7 +875,7 @@ def test_multiple_source_brands_can_share_one_designer_and_unused_auto_designer_
         mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == collab_brand).one()
         shared_designer = db.query(Designer).filter(Designer.name == main_brand).one()
         assert int(mapping.designer_id or 0) == int(shared_designer.id)
-        assert mapping.is_admin_touched is True
+        assert mapping.is_admin_touched is False
         assert db.query(Designer).filter(Designer.name == collab_brand).count() == 0
 
         collab_listing = (
