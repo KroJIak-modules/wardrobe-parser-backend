@@ -181,6 +181,10 @@ def list_dedup_decisions(
 
 
 @router.get("/dedup/decisions/count", dependencies=[Depends(require_permission("control.dedup.read"))])
-def count_dedup_decisions(db: Session = Depends(get_db)) -> dict:
-    total = DedupServiceV2(db).count_decisions()
+def count_dedup_decisions(
+    action: str = Query(default="", max_length=32),
+    db: Session = Depends(get_db),
+) -> dict:
+    normalized_action = "keep" if action in {"keep_left", "keep_right"} else action
+    total = DedupServiceV2(db).decisions.count_decisions(action=normalized_action)
     return {"total": total}
