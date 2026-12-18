@@ -17,7 +17,7 @@ from app.services.auth.admin_auth_service import AdminAuthContext, require_permi
 from app.services.catalog.admin_product_view_service import AdminProductViewService
 from app.services.catalog.admin_again_view_service import AdminAgainViewService
 from app.services.catalog.media_asset_service import MediaAssetService
-from app.services.catalog.sync_error_humanizer import humanize_sync_error, normalize_sync_error_code
+from app.services.catalog.sync_error_humanizer import humanize_probe_failure, humanize_sync_error, normalize_sync_error_code
 from app.services.catalog.product_ingest_service import ProductIngestService
 from app.services.catalog.product_query_service import ProductQueryService
 from app.services.catalog.designer_catalog_sync_service import DesignerCatalogSyncService
@@ -206,6 +206,8 @@ def _extract_probe_failure(events: list[dict], status_payload: dict) -> tuple[st
     status_error = str(status_payload.get("error") or "").strip()
     report_error = ""
     fetch_skip_reason = ""
+    error_message = ""
+    error_code: str | None = None
 
     for event in reversed(events):
         if str(event.get("type") or "").strip() == "source_progress":
@@ -226,59 +228,94 @@ def _extract_probe_failure(events: list[dict], status_payload: dict) -> tuple[st
         error_block = payload.get("error") if isinstance(payload.get("error"), dict) else {}
         report_errors = error_block.get("report_errors") if isinstance(error_block.get("report_errors"), list) else []
         report_error = next((str(item).strip() for item in reversed(report_errors) if str(item).strip()), "")
-        candidate_message = error_message or report_error or fetch_skip_reason or status_error
-        if _looks_like_probe_transport_failure(candidate_message):
-            return ("temporary_source_failure", candidate_message)
-        normalized_code = normalize_sync_error_code(candidate_message, error_code)
-        if normalized_code in {"service_unavailable", "service_timeout"}:
-            return ("temporary_source_failure", candidate_message)
-        if report_error.startswith("product_not_found:") or error_message.startswith("product_not_found:"):
-            return ("product_not_found", None)
-        if error_message or report_error:
-            return (error_code or normalized_code or "probe_failed", candidate_message)
+        break
 
-    if _looks_like_probe_transport_failure(fetch_skip_reason or status_error):
-        return ("temporary_source_failure", fetch_skip_reason or status_error)
-    if status_error.startswith("product_not_found:"):
-        return ("product_not_found", None)
-    if status_error:
-        normalized_code = normalize_sync_error_code(status_error)
-        if normalized_code in {"service_unavailable", "service_timeout"}:
-            return ("temporary_source_failure", status_error)
-        return (normalized_code or "probe_failed", status_error)
+    def _is_synthetic_not_found(value: str) -> bool:
+        return value.startswith("product_not_found:")
+
+    candidates = [
+        value
+        for value in (fetch_skip_reason, error_message, report_error, status_error)
+        if value
+    ]
+    # A strategy skip reason describes the real failure (403, captcha, timeout).
+    # Prefer it over the synthetic product_not_found marker from the probe filter.
+    ordered = [value for value in candidates if not _is_synthetic_not_found(value)]
+    ordered.extend(value for value in candidates if _is_synthetic_not_found(value))
+
+    for candidate in ordered:
+        if _looks_like_probe_transport_failure(candidate):
+            return ("temporary_source_failure", candidate)
+        normalized = normalize_sync_error_code(candidate, error_code)
+        if normalized in {"service_unavailable", "service_timeout"}:
+            return ("temporary_source_failure", candidate)
+        if normalized == "source_unavailable":
+            return ("source_unavailable", candidate)
+        if normalized == "product_not_found":
+            return ("product_not_found", candidate)
+        if normalized:
+            return (normalized, candidate)
     return (None, None)
 
 
 def _probe_temporary_failure_message(error_message: str | None, error_code: str | None = None) -> str:
     if _looks_like_probe_transport_failure(error_message or ""):
         return "Источник временно оборвал загрузку страницы товара. Попробуй повторить еще раз."
-    return humanize_sync_error(error_message, error_code) or "Источник временно не смог отдать данные по ссылке. Попробуй повторить позже."
+    return humanize_probe_failure(error_message, error_code)
+
+
+def _extract_response_detail(response: object) -> str:
+    try:
+        payload = response.json()
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    detail = payload.get("detail")
+    return str(detail).strip() if isinstance(detail, str) else ""
 
 
 def _probe_service_product(url: str) -> dict:
     last_failure_kind: str | None = None
     last_failure_message: str | None = None
-    last_failure_code: str | None = None
 
     for attempt_index in range(_PROBE_MAX_ATTEMPTS):
         is_last_attempt = attempt_index == _PROBE_MAX_ATTEMPTS - 1
-        create_res = requests.post(_service_url("/probe/jobs"), json={"product_url": url, "dry_run": True}, timeout=(5, 30))
         try:
-            create_res.raise_for_status()
-        except requests.HTTPError as exc:
-            if create_res.status_code == 409:
-                raise ValidationError("Предыдущая проверка ссылки еще не завершилась. Подожди немного и попробуй снова.") from exc
-            raise
+            create_res = requests.post(_service_url("/probe/jobs"), json={"product_url": url, "dry_run": True}, timeout=(5, 30))
+        except requests.RequestException as exc:
+            raise ValidationError(humanize_probe_failure(str(exc), exc.__class__.__name__)) from exc
+        if int(getattr(create_res, "status_code", 0) or 0) >= 400:
+            status_code = int(create_res.status_code)
+            detail = _extract_response_detail(create_res)
+            if status_code == 409:
+                raise ValidationError("Предыдущая проверка ссылки еще не завершилась. Подожди немного и попробуй снова.")
+            if status_code == 400 and detail.startswith("source for host not found"):
+                raise ValidationError("Этот сайт не подключён как источник. Добавь источник в настройках или заполни карточку вручную.")
+            if status_code == 400 and detail == "product_url_not_product_page":
+                raise ValidationError("Ссылка ведёт не на карточку товара. Проверь ссылку и попробуй снова.")
+            if status_code >= 500:
+                raise ValidationError("Сервис синхронизации временно недоступен. Попробуй повторить проверку позже.")
+            raise ValidationError("Не удалось запустить проверку ссылки. Проверь ссылку и попробуй снова.")
         create_payload = create_res.json() if isinstance(create_res.json(), dict) else {}
         job_id = str(create_payload.get("job_id") or "").strip()
         if not job_id:
-            raise ValidationError("service probe did not return job_id")
+            raise ValidationError("Сервис синхронизации не смог начать проверку ссылки. Попробуй повторить позже.")
 
         status_payload: dict = {}
         status_value = ""
         for _ in range(_PROBE_POLL_ATTEMPTS):
-            status_res = requests.get(_service_url(f"/probe/jobs/{job_id}"), timeout=(5, 20))
-            status_res.raise_for_status()
+            try:
+                status_res = requests.get(_service_url(f"/probe/jobs/{job_id}"), timeout=(5, 20))
+            except requests.RequestException as exc:
+                raise ValidationError(humanize_probe_failure(str(exc), exc.__class__.__name__)) from exc
+            status_code = int(getattr(status_res, "status_code", 0) or 0)
+            if status_code == 404:
+                raise ValidationError("Сервис синхронизации перезапустился во время проверки. Попробуй ещё раз.")
+            if status_code >= 500:
+                raise ValidationError("Сервис синхронизации временно недоступен. Попробуй повторить проверку позже.")
+            if status_code >= 400:
+                raise ValidationError("Не удалось проверить статус загрузки товара. Попробуй ещё раз.")
             status_payload = status_res.json() if isinstance(status_res.json(), dict) else {}
             status_value = str(status_payload.get("status") or "").strip().lower()
             if status_value in {"completed", "failed", "canceled"}:
@@ -289,7 +326,15 @@ def _probe_service_product(url: str) -> dict:
             _cancel_probe_job(job_id)
             raise ValidationError("Источник отвечает слишком долго. Попробуй повторить еще раз позже.")
 
-        events = _fetch_probe_job_events(job_id)
+        try:
+            events = _fetch_probe_job_events(job_id)
+        except requests.HTTPError as exc:
+            response = getattr(exc, "response", None)
+            if response is not None and int(getattr(response, "status_code", 0) or 0) == 404:
+                raise ValidationError("Сервис синхронизации перезапустился во время проверки. Попробуй ещё раз.") from exc
+            raise ValidationError("Сервис синхронизации временно недоступен. Попробуй повторить проверку позже.") from exc
+        except requests.RequestException as exc:
+            raise ValidationError(humanize_probe_failure(str(exc), exc.__class__.__name__)) from exc
         item = _extract_probe_item(events)
         if item is not None:
             return item
@@ -297,14 +342,21 @@ def _probe_service_product(url: str) -> dict:
         failure_kind, failure_message = _extract_probe_failure(events, status_payload)
         last_failure_kind = failure_kind
         last_failure_message = failure_message
-        last_failure_code = failure_kind
-        if failure_kind == "temporary_source_failure" and not is_last_attempt:
+        if failure_kind in {"temporary_source_failure", "source_unavailable"} and not is_last_attempt:
             time.sleep(_PROBE_RETRY_DELAY_SEC)
             continue
         break
+
+    if last_failure_kind == "product_not_found":
+        raise NotFoundError(humanize_probe_failure(last_failure_message, "product_not_found"))
     if last_failure_kind == "temporary_source_failure":
-        raise ValidationError(_probe_temporary_failure_message(last_failure_message, last_failure_code))
-    raise NotFoundError("Товар по URL не найден")
+        raise ValidationError(_probe_temporary_failure_message(last_failure_message))
+    if last_failure_kind:
+        raise ValidationError(humanize_probe_failure(last_failure_message, last_failure_kind))
+    raise ValidationError(
+        "Не удалось распознать товар на странице: сайт вернул пустую или неполную карточку. "
+        "Попробуй позже или заполни карточку вручную."
+    )
 
 
 def _preview_payload_from_service_item(item: dict) -> dict:

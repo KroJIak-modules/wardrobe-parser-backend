@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
 from app.core.config import settings
 from app.core.database import SessionLocal
-from app.models import AdminUiSettings
+from app.core.exceptions import ValidationError
+from app.models import AdminUiSettings, SyncJob
 from app.services.catalog.filter_assignment_queue import ProductFilterAssignmentQueue
 from app.services.catalog.filter_assignment_service import ProductFilterAssignmentService
 from app.services.catalog.site_catalog_sort_price_queue import SiteCatalogSortPriceQueue
@@ -81,24 +82,41 @@ def _run_auto_sync_once() -> tuple[bool, int]:
         if wait_sec > 0:
             return True, max(1, wait_sec)
 
+        previous_state = (
+            entity.auto_sync_last_started_at,
+            entity.auto_sync_last_finished_at,
+            entity.auto_sync_last_status,
+            entity.auto_sync_last_error,
+            entity.auto_sync_next_run_at,
+        )
+        # Commit "started" before launching the job: the poll thread may finish
+        # a very fast job before start_job() returns and must win the status update.
+        entity.auto_sync_last_started_at = now_utc
+        entity.auto_sync_last_status = "started"
+        entity.auto_sync_last_finished_at = None
+        entity.auto_sync_last_error = None
+        entity.auto_sync_next_run_at = now_utc + timedelta(minutes=period_minutes)
+        db.commit()
         try:
             SyncJobService(db).start_job(
                 triggered_by_admin_user_id=None,
                 source_keys=None,
                 trigger_kind="scheduled",
             )
-            entity.auto_sync_last_started_at = now_utc
-            entity.auto_sync_last_status = "started"
-            entity.auto_sync_last_error = None
-            entity.auto_sync_next_run_at = now_utc + timedelta(minutes=period_minutes)
-            db.commit()
             logger.info("Auto-sync started, next run at %s", entity.auto_sync_next_run_at.isoformat())
             return True, max(1, period_minutes * 60)
         except HTTPException as exc:
             detail = str(getattr(exc, "detail", "") or "").strip() or f"http_{exc.status_code}"
+            db.refresh(entity)
             if int(exc.status_code) == 409:
+                (
+                    entity.auto_sync_last_started_at,
+                    entity.auto_sync_last_finished_at,
+                    entity.auto_sync_last_status,
+                    entity.auto_sync_last_error,
+                    _previous_next_run_at,
+                ) = previous_state
                 entity.auto_sync_last_status = "busy"
-                entity.auto_sync_last_error = None
                 entity.auto_sync_next_run_at = now_utc + timedelta(seconds=30)
                 db.commit()
                 logger.info("Auto-sync skipped: sync already running. retry in 30s")
@@ -110,8 +128,19 @@ def _run_auto_sync_once() -> tuple[bool, int]:
             db.commit()
             logger.warning("Auto-sync failed: %s. retry in 60s", detail)
             return False, 60
+        except ValidationError as exc:
+            detail = str(exc) or "auto sync failed"
+            db.refresh(entity)
+            entity.auto_sync_last_status = "error"
+            entity.auto_sync_last_error = detail[:1024]
+            entity.auto_sync_last_finished_at = now_utc
+            entity.auto_sync_next_run_at = now_utc + timedelta(seconds=60)
+            db.commit()
+            logger.warning("Auto-sync failed: %s. retry in 60s", detail)
+            return False, 60
         except Exception as exc:  # pragma: no cover - runtime guard
             detail = str(exc) or "auto sync failed"
+            db.refresh(entity)
             entity.auto_sync_last_status = "error"
             entity.auto_sync_last_error = detail[:1024]
             entity.auto_sync_last_finished_at = now_utc
@@ -231,6 +260,46 @@ def _run_site_sort_price_refresh_once(batch_size: int) -> int:
         db.close()
 
 
+def _reconcile_auto_sync_status_once() -> None:
+    """Reconcile stale auto-sync status with the latest scheduled job."""
+    db = SessionLocal()
+    try:
+        entity = db.query(AdminUiSettings).filter(AdminUiSettings.id == 1).one_or_none()
+        if entity is None or getattr(entity, "auto_sync_last_started_at", None) is None:
+            return
+        started_at = _to_utc(entity.auto_sync_last_started_at)
+        latest = (
+            db.query(SyncJob)
+            .filter(SyncJob.trigger_kind == "scheduled")
+            .order_by(SyncJob.id.desc())
+            .first()
+        )
+        if latest is None:
+            return
+        latest_started = _to_utc(latest.started_at or latest.created_at)
+        if started_at is not None and latest_started is not None and latest_started < started_at - timedelta(minutes=5):
+            return
+        job_status = str(latest.status or "").strip().lower()
+        current_status = str(entity.auto_sync_last_status or "").strip().lower()
+        if job_status in {"completed", "failed", "canceled"}:
+            if (
+                current_status != job_status
+                or _to_utc(entity.auto_sync_last_finished_at) != _to_utc(latest.finished_at)
+                or entity.auto_sync_last_error != (None if job_status == "completed" else latest.error_message)
+            ):
+                SyncJobService._sync_auto_sync_status_from_job(db, latest, error_message=latest.error_message)
+                db.commit()
+        elif job_status in {"queued", "running"} and current_status != "running":
+            entity.auto_sync_last_status = "running"
+            entity.auto_sync_last_finished_at = None
+            entity.auto_sync_last_error = None
+            db.commit()
+    except Exception as exc:  # pragma: no cover - worker runtime guard
+        logger.exception("Auto-sync status reconcile failed: %s", exc)
+    finally:
+        db.close()
+
+
 def run_forever() -> None:
     bybit_interval_sec = max(30, int(settings.pricing_bybit_worker_interval_sec))
     bybit_transport_retry_sec = max(10, min(30, bybit_interval_sec // 2))
@@ -257,8 +326,10 @@ def run_forever() -> None:
         site_sort_price_batch_size,
         site_sort_price_debounce_sec,
     )
+    _reconcile_auto_sync_status_once()
     next_bybit_at = time.time()
     next_auto_sync_at = time.time()
+    next_auto_sync_status_at = time.time() + 15
     next_weight_recalc_at = time.time()
     next_filter_assignment_at = time.time()
     next_site_sort_price_at = time.time()
@@ -277,6 +348,9 @@ def run_forever() -> None:
         if now >= next_auto_sync_at:
             _, delay_sec = _run_auto_sync_once()
             next_auto_sync_at = now + max(1, int(delay_sec))
+        if now >= next_auto_sync_status_at:
+            _reconcile_auto_sync_status_once()
+            next_auto_sync_status_at = now + 15
         if now >= next_weight_recalc_at:
             processed = _run_weight_recalc_once(weight_recalc_batch_size)
             next_weight_recalc_at = now + (1 if processed > 0 else weight_recalc_idle_sec)

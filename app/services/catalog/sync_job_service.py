@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Lock, Thread
 import logging
 import time
@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.core.exceptions import ValidationError
-from app.models import SyncJob, SyncJobSourceRun
+from app.models import AdminUiSettings, SyncJob, SyncJobSourceRun
 from app.repositories.catalog_products import CatalogProductRepository
 from app.repositories.catalog_sources import CatalogSourceRepository
 from app.repositories.catalog_sync import CatalogSyncRepository
@@ -39,6 +39,74 @@ class SyncJobService:
     @staticmethod
     def _utcnow() -> datetime:
         return datetime.now(timezone.utc)
+
+    @staticmethod
+    def _as_utc(value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    @classmethod
+    def _sync_auto_sync_status_from_job(
+        cls,
+        db: Session,
+        job: SyncJob | None,
+        *,
+        error_message: str | None = None,
+    ) -> None:
+        if job is None:
+            return
+        if str(getattr(job, "trigger_kind", "") or "").strip().lower() != "scheduled":
+            return
+        entity = db.query(AdminUiSettings).filter(AdminUiSettings.id == 1).one_or_none()
+        if entity is None:
+            return
+        status = cls._normalize_job_status(getattr(job, "status", None))
+        finished_at = cls._as_utc(getattr(job, "finished_at", None)) or cls._utcnow()
+        if status == "completed":
+            entity.auto_sync_last_status = "completed"
+            entity.auto_sync_last_finished_at = finished_at
+            entity.auto_sync_last_error = None
+        elif status == "failed":
+            entity.auto_sync_last_status = "failed"
+            entity.auto_sync_last_finished_at = finished_at
+            message = str(error_message or getattr(job, "error_message", None) or "").strip()
+            entity.auto_sync_last_error = message[:1024] or None
+            retry_at = finished_at + timedelta(minutes=30)
+            current_next = cls._as_utc(getattr(entity, "auto_sync_next_run_at", None))
+            if current_next is None or retry_at < current_next:
+                entity.auto_sync_next_run_at = retry_at
+        elif status == "canceled":
+            entity.auto_sync_last_status = "canceled"
+            entity.auto_sync_last_finished_at = finished_at
+            entity.auto_sync_last_error = None
+
+    @classmethod
+    def _fail_running_source_runs(
+        cls,
+        db: Session,
+        *,
+        backend_job_id: int,
+        error_code: str,
+        error_message: str,
+        finished_at: datetime | None = None,
+    ) -> None:
+        now = finished_at or cls._utcnow()
+        runs = (
+            db.query(SyncJobSourceRun)
+            .filter(
+                SyncJobSourceRun.sync_job_id == int(backend_job_id),
+                SyncJobSourceRun.status == "running",
+            )
+            .all()
+        )
+        for run in runs:
+            run.status = "failed"
+            run.finished_at = now
+            run.error_code = error_code
+            run.error_message = error_message
 
     @staticmethod
     def _service_url(path: str) -> str:
@@ -294,6 +362,7 @@ class SyncJobService:
                         synchronize_session=False,
                     )
                 )
+                cls._sync_auto_sync_status_from_job(db, job, error_message=job.error_message)
             db.commit()
         except Exception:
             db.rollback()
@@ -518,20 +587,48 @@ class SyncJobService:
         синхронизацию: повторяем запрос, пока он не пройдёт.
         """
         last_error: Exception | None = None
+        last_status: int = 0
         for attempt in range(4):
             try:
                 response = requests.get(url, params=params, timeout=(5, 60))
+                last_status = int(getattr(response, "status_code", 0) or 0)
+                if last_status == 404:
+                    response.raise_for_status()
+                if last_status >= 500:
+                    raise requests.exceptions.HTTPError(f"HTTP {last_status}", response=response)
                 response.raise_for_status()
                 payload = response.json()
-                return payload if isinstance(payload, dict) else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("service returned non-object JSON")
+                return payload
             except requests.exceptions.HTTPError as exc:
-                # Сервис потерял задание (например, после перезапуска) —
-                # повтор не поможет.
-                raise exc
-            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
+                response = getattr(exc, "response", None)
+                status = int(getattr(response, "status_code", last_status) or last_status or 0)
+                if status == 404:
+                    # Сервис потерял задание (например, после перезапуска) —
+                    # повтор не поможет.
+                    raise
                 last_error = exc
-                time.sleep(min(2.0 * (attempt + 1), 8.0))
-        raise last_error if last_error else RuntimeError("service request failed")
+                if attempt < 3:
+                    time.sleep(min(2.0 * (attempt + 1), 8.0))
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.ContentDecodingError,
+                ValueError,
+            ) as exc:
+                last_error = exc
+                if attempt < 3:
+                    time.sleep(min(2.0 * (attempt + 1), 8.0))
+        if last_error is None:
+            raise RuntimeError("service request failed")
+        if isinstance(last_error, requests.exceptions.HTTPError):
+            response = getattr(last_error, "response", None)
+            status = int(getattr(response, "status_code", 0) or 0)
+            if status == 404:
+                raise last_error
+        raise requests.exceptions.ConnectionError(f"service api unavailable: {last_error}") from last_error
 
     @staticmethod
     def _is_service_job_lost(exc: Exception) -> bool:
@@ -628,6 +725,8 @@ class SyncJobService:
                 if service_status in {"completed", "failed", "canceled"}:
                     final_status = cls._normalize_job_status(service_status)
                     error_message = humanize_sync_error(str(status_payload.get("error") or "").strip() or None)
+                    if final_status == "failed" and not error_message:
+                        error_message = "Синхронизация завершилась с ошибкой. Проверь проблемы по источникам ниже."
                     break
                 time.sleep(2.0)
 
@@ -652,6 +751,7 @@ class SyncJobService:
                         else "Все выбранные источники обработаны"
                     )
                 job.current_stage_updated_at = cls._utcnow()
+                cls._sync_auto_sync_status_from_job(db, job, error_message=error_message)
             DesignerCatalogSyncService(db).reconcile(sync_product_links=True, track_reappearance=True)
             # Реконсиляция меняет состав дизайнеров и счётчики по брендам —
             # кэш состояния витрины сбрасываем явно, а не ждём истечения срока.
@@ -678,6 +778,14 @@ class SyncJobService:
                     job.current_stage_label = "Синхронизация остановлена из-за ошибки"
                 job.current_stage_detail = job.error_message
                 job.current_stage_updated_at = cls._utcnow()
+                cls._fail_running_source_runs(
+                    db,
+                    backend_job_id=int(job.id),
+                    error_code=normalize_sync_error_code(job.error_message) or "source_failed",
+                    error_message=job.error_message or "Синхронизация остановлена из-за ошибки.",
+                    finished_at=job.finished_at,
+                )
+                cls._sync_auto_sync_status_from_job(db, job, error_message=job.error_message)
                 db.commit()
         finally:
             with cls._lock:
@@ -763,5 +871,6 @@ class SyncJobService:
         backend_job.current_stage_label = "Синхронизация отменена"
         backend_job.current_stage_detail = "Обработка источников остановлена администратором"
         backend_job.current_stage_updated_at = self._utcnow()
+        self._sync_auto_sync_status_from_job(self.db, backend_job)
         self.db.commit()
         return self.serialize_job(int(job_id))

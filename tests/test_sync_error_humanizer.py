@@ -7,8 +7,8 @@ import requests
 from app.api.v1.sources import _source_payload
 from app.core.database import SessionLocal
 from app.core.exceptions import ValidationError
-from app.models import ProductListing, Source, SourceSetting, SourceSyncState, SyncJob, SyncJobSourceRun
-from app.services.catalog.sync_error_humanizer import humanize_sync_error
+from app.models import AdminUiSettings, ProductListing, Source, SourceSetting, SourceSyncState, SyncJob, SyncJobSourceRun
+from app.services.catalog.sync_error_humanizer import humanize_probe_failure, humanize_sync_error
 from app.services.catalog.sync_job_service import SyncJobService
 
 
@@ -23,7 +23,7 @@ def test_humanize_sync_error_translates_service_connection_failure() -> None:
 
 def test_humanize_sync_error_translates_source_access_block() -> None:
     assert humanize_sync_error("storefront_blocked: Cloudflare captcha") == (
-        "Сайт источника временно ограничил автоматический доступ. Попробуй повторить синхронизацию позже."
+        "Сайт источника требует пройти проверку Cloudflare или капчу. Попробуй повторить позже."
     )
 
 
@@ -636,5 +636,96 @@ def test_failed_job_does_not_expose_stale_running_source() -> None:
             db.query(SourceSetting).filter(SourceSetting.source_id == source_id).delete(synchronize_session=False)
             db.query(SourceSyncState).filter(SourceSyncState.source_id == source_id).delete(synchronize_session=False)
             db.query(Source).filter(Source.id == source_id).delete(synchronize_session=False)
+        db.commit()
+        db.close()
+
+
+def test_humanize_probe_failure_covers_distinct_failure_modes() -> None:
+    assert "Cloudflare или капчу" in humanize_probe_failure("source_captcha")
+    assert "заблокировал доступ с нашего сервера" in humanize_probe_failure("source_ip_blocked")
+    assert "войти в аккаунт" in humanize_probe_failure("source_login_required")
+    assert "ограничил частоту запросов" in humanize_probe_failure("source_rate_limited")
+    assert "не найден или уже удалён" in humanize_probe_failure("product_not_found:https://example.com/item")
+    assert "изменил разметку" in humanize_probe_failure("product_jsonld_not_found")
+    assert "название или цену" in humanize_probe_failure("product_price_not_found")
+    assert "временно недоступен" in humanize_probe_failure("503 Server Error: Service Unavailable")
+    assert "ограничил автоматический доступ" in humanize_probe_failure("403 Client Error: Forbidden")
+
+
+def test_humanize_sync_error_separates_source_unavailable_from_service_unavailable() -> None:
+    assert humanize_sync_error(
+        "HTTPConnectionPool(host='www.grailed.com', port=443): Max retries exceeded (Caused by NameResolutionError)"
+    ) == "Сайт источника временно недоступен. Попробуй повторить позже."
+    assert humanize_sync_error("service api unavailable: ChunkedEncodingError") == (
+        "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже."
+    )
+
+
+def test_scheduled_job_updates_auto_sync_status_and_retries_after_failure() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    db = SessionLocal()
+    job_id: int | None = None
+    entity = db.query(AdminUiSettings).filter(AdminUiSettings.id == 1).one_or_none()
+    if entity is None:
+        entity = AdminUiSettings(id=1, auto_sync_period_minutes=60)
+        db.add(entity)
+        db.flush()
+    previous = (
+        entity.auto_sync_last_started_at,
+        entity.auto_sync_last_finished_at,
+        entity.auto_sync_last_status,
+        entity.auto_sync_last_error,
+        entity.auto_sync_next_run_at,
+    )
+    try:
+        now = datetime.now(timezone.utc)
+        job = SyncJob(
+            trigger_kind="scheduled",
+            status="failed",
+            total_sources=1,
+            finished_at=now,
+            error_message="Сервис синхронизации временно недоступен. Попробуй повторить запуск позже.",
+        )
+        db.add(job)
+        db.flush()
+        job_id = int(job.id)
+        entity.auto_sync_last_started_at = now - timedelta(minutes=5)
+        entity.auto_sync_last_finished_at = None
+        entity.auto_sync_last_status = "started"
+        entity.auto_sync_last_error = None
+        entity.auto_sync_next_run_at = now + timedelta(hours=12)
+        db.commit()
+
+        SyncJobService._sync_auto_sync_status_from_job(db, job, error_message=job.error_message)
+        db.commit()
+        db.refresh(entity)
+
+        assert entity.auto_sync_last_status == "failed"
+        assert entity.auto_sync_last_finished_at is not None
+        assert entity.auto_sync_last_error == job.error_message
+        assert entity.auto_sync_next_run_at is not None
+        assert entity.auto_sync_next_run_at < now + timedelta(hours=1)
+
+        job.status = "completed"
+        job.finished_at = now + timedelta(minutes=1)
+        job.error_message = None
+        SyncJobService._sync_auto_sync_status_from_job(db, job, error_message=None)
+        db.commit()
+        db.refresh(entity)
+
+        assert entity.auto_sync_last_status == "completed"
+        assert entity.auto_sync_last_error is None
+    finally:
+        if job_id is not None:
+            db.query(SyncJob).filter(SyncJob.id == job_id).delete(synchronize_session=False)
+        if entity is not None:
+            (
+                entity.auto_sync_last_started_at,
+                entity.auto_sync_last_finished_at,
+                entity.auto_sync_last_status,
+                entity.auto_sync_last_error,
+                entity.auto_sync_next_run_at,
+            ) = previous
         db.commit()
         db.close()
