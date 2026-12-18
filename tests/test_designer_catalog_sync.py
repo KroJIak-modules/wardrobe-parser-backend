@@ -862,14 +862,14 @@ def test_admin_designer_editor_endpoint_returns_200(monkeypatch) -> None:
     assert isinstance(payload.get("designers"), list)
 
 
-def test_multiple_source_brands_can_share_one_designer_and_unused_auto_designer_is_removed() -> None:
+def test_multiple_source_brands_can_share_one_designer_and_unused_auto_designer_is_removed(monkeypatch) -> None:
     db = SessionLocal()
     try:
         source = _create_source(db, key="source-zeta")
         main_brand = "ZZ TEST 424"
         collab_brand = "ZZ TEST 424 x Hoorsenbuhs"
         _create_sync_product(db, source=source, brand=main_brand, suffix="424-main")
-        _create_sync_product(db, source=source, brand=collab_brand, suffix="424-collab")
+        collab_product, _ = _create_sync_product(db, source=source, brand=collab_brand, suffix="424-collab")
 
         service = AdminEditorService(db)
         state = service.list_designer_editor_state()
@@ -877,13 +877,25 @@ def test_multiple_source_brands_can_share_one_designer_and_unused_auto_designer_
             if row["source_brand"] == collab_brand:
                 row["designer_name"] = main_brand
 
-        service.save_designer_editor_state({"rows": state["rows"], "designers": state["designers"]})
+        monkeypatch.setattr(
+            DesignerCatalogSyncService,
+            "reconcile",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("brand rename must not reconcile the entire catalog")
+            ),
+        )
+        result = service.save_designer_editor_state({"rows": state["rows"], "designers": state["designers"]})
+        monkeypatch.undo()
+        rows_by_brand = {row["source_brand"]: row for row in result["rows"]}
+        assert rows_by_brand[collab_brand]["designer_name"] == main_brand
+        assert any(item["name"] == main_brand for item in result["designers"])
 
         mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == collab_brand).one()
         shared_designer = db.query(Designer).filter(Designer.name == main_brand).one()
         assert int(mapping.designer_id or 0) == int(shared_designer.id)
         assert mapping.is_admin_touched is False
         assert db.query(Designer).filter(Designer.name == collab_brand).count() == 0
+        assert int(db.query(Product).filter(Product.id == int(collab_product.id)).one().designer_id or 0) == int(shared_designer.id)
 
         collab_listing = (
             db.query(ProductListing)

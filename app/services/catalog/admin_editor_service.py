@@ -273,6 +273,24 @@ class AdminEditorService:
                 items.append(payload)
         return items
 
+    def _serialize_designers(self, designers: list[Designer] | None = None) -> list[dict]:
+        designer_rows = designers if designers is not None else self.db.query(Designer).all()
+        return sorted(
+            (
+                {
+                    "id": str(designer.id),
+                    "name": self._normalize_text(designer.name),
+                    "description": str(designer.description or "").strip(),
+                    # Тумблер дизайнера — видимость дизайнера на сайте.
+                    # Пока он выключен, его бренды тоже считаются выключенными.
+                    "is_enabled": bool(getattr(designer, "is_enabled", True)),
+                    "is_admin_touched": bool(getattr(designer, "is_admin_touched", False)),
+                }
+                for designer in designer_rows
+            ),
+            key=lambda item: (str(item["name"]).casefold(), str(item["id"])),
+        )
+
     def list_designer_editor_state(self, *, reconcile: bool = False) -> dict:
         sync = DesignerCatalogSyncService(self.db)
         if reconcile:
@@ -319,22 +337,7 @@ class AdminEditorService:
                 }
             )
 
-        designers = sorted(
-            (
-                {
-                    "id": str(designer.id),
-                    "name": self._normalize_text(designer.name),
-                    "description": str(designer.description or "").strip(),
-                    # Тумблер дизайнера — видимость дизайнера на сайте.
-                    # Пока он выключен, его бренды тоже считаются выключенными.
-                    "is_enabled": bool(getattr(designer, "is_enabled", True)),
-                    "is_admin_touched": bool(getattr(designer, "is_admin_touched", False)),
-                }
-                for designer in designer_rows
-            ),
-            key=lambda item: (str(item["name"]).casefold(), str(item["id"])),
-        )
-        return {"rows": result_rows, "designers": designers}
+        return {"rows": result_rows, "designers": self._serialize_designers(designer_rows)}
 
     def _brand_reset_rows(
         self,
@@ -444,7 +447,6 @@ class AdminEditorService:
             return slug
 
         desired_designer_ids: set[int] = set()
-
         for raw_designer in designers:
             if not isinstance(raw_designer, dict):
                 continue
@@ -472,28 +474,54 @@ class AdminEditorService:
             entity.name = designer_name
             entity.description = next_description
             desired_designer_ids.add(int(entity.id))
+
+        designers_by_name = {
+            normalize_designer_text(designer.name): designer
+            for designer in existing_designers.values()
+            if normalize_designer_text(designer.name)
+        }
+
+        def ensure_designer(name: str, current: Designer | None) -> Designer:
+            normalized_name = normalize_designer_text(name)
+            if current is not None and normalize_designer_text(current.name) == normalized_name:
+                return current
+            existing = designers_by_name.get(normalized_name)
+            if existing is not None:
+                return existing
+            created = Designer(
+                name=normalized_name,
+                slug=next_slug(normalized_name),
+                origin_kind="auto",
+                is_admin_touched=False,
+                is_enabled=True,
+            )
+            self.db.add(created)
+            self.db.flush()
+            existing_designers[int(created.id)] = created
+            designers_by_name[normalized_name] = created
+            return created
+
         existing_source_mappings = {
             self._normalize_text(row.source_name): row
             for row in self.db.query(DesignerSourceName).order_by(DesignerSourceName.id.asc()).all()
             if self._normalize_text(row.source_name)
         }
-
         seen_source_names: set[str] = set()
         visibility_source_names: set[str] = set()
+        link_source_brands: set[str] = set()
+        changed_mappings: dict[str, DesignerSourceName] = {}
         visibility_service = DesignerVisibilityService(self.db)
         for raw_row in rows:
             if not isinstance(raw_row, dict):
                 continue
             source_name = self._normalize_text(raw_row.get("source_brand"))
-            if not source_name:
+            if not source_name or source_name in seen_source_names:
                 continue
-            source_key = source_name
-            if source_key in seen_source_names:
-                continue
-            seen_source_names.add(source_key)
+            seen_source_names.add(source_name)
             include_in_designers = bool(raw_row.get("include_in_designers"))
             designer_name = self._normalize_text(raw_row.get("designer_name"))
             mapping = existing_source_mappings.get(source_name)
+            is_new_mapping = mapping is None
             if mapping is None:
                 mapping = DesignerSourceName(
                     source_name=source_name,
@@ -502,13 +530,15 @@ class AdminEditorService:
                     is_admin_touched=False,
                 )
                 self.db.add(mapping)
-                self.db.flush()
                 existing_source_mappings[source_name] = mapping
-            next_designer_name = designer_name or source_name
+            old_designer_name = normalize_designer_text(mapping.designer_name) or source_name
+            old_designer_id = int(mapping.designer_id) if mapping.designer_id is not None else None
             was_enabled = bool(mapping.is_enabled)
+            next_designer_name = designer_name or source_name
             if was_enabled != include_in_designers:
                 mapping.is_admin_touched = not include_in_designers
                 visibility_source_names.add(source_name)
+                link_source_brands.add(source_name)
             mapping.designer_name = next_designer_name
             mapping.is_enabled = include_in_designers
             if include_in_designers and not was_enabled:
@@ -517,25 +547,47 @@ class AdminEditorService:
                     visibility_service.product_ids_for_brand(source_name),
                     held=False,
                 )
+            target_name = normalize_designer_text(next_designer_name) or source_name
+            current_designer = (
+                existing_designers.get(old_designer_id)
+                if old_designer_id is not None
+                else mapping.designer
+            )
+            linked = ensure_designer(target_name, current_designer)
+            mapping.designer_id = int(linked.id)
+            mapping.designer = linked
+            if is_new_mapping or old_designer_id != int(linked.id) or old_designer_name != target_name:
+                link_source_brands.add(source_name)
+                visibility_source_names.add(source_name)
+            if (
+                is_new_mapping
+                or old_designer_id != int(linked.id)
+                or old_designer_name != target_name
+                or was_enabled != include_in_designers
+            ):
+                changed_mappings[source_name] = mapping
 
-        DesignerCatalogSyncService(self.db).reconcile(sync_product_links=True)
-        ProductVisibilityService(self.db).refresh_source_brands(visibility_source_names)
+        self.db.flush()
+        if link_source_brands:
+            DesignerCatalogSyncService(self.db).sync_product_links_for_source_brands(
+                sorted(link_source_brands)
+            )
+        if visibility_source_names:
+            ProductVisibilityService(self.db).refresh_source_brands(visibility_source_names)
 
         referenced_designer_ids = {
-            int(row[0])
-            for row in (
+            int(designer_id)
+            for designer_id, in (
                 self.db.query(Product.designer_id)
                 .filter(Product.designer_id.is_not(None))
+                .distinct()
                 .all()
             )
         }
         referenced_designer_ids.update(
-            int(row[0])
-            for row in (
-                self.db.query(DesignerSourceName.designer_id)
-                .filter(DesignerSourceName.designer_id.is_not(None))
-                .all()
-            )
+            int(mapping.designer_id)
+            for mapping in existing_source_mappings.values()
+            if mapping.designer_id is not None
         )
         for designer_id, entity in list(existing_designers.items()):
             if inspect(entity).deleted:
@@ -550,7 +602,16 @@ class AdminEditorService:
             existing_designers.pop(designer_id, None)
 
         self.db.flush()
-        return self.list_designer_editor_state(reconcile=False)
+        self._designer_editor_state_cache = None
+        state_cache().invalidate()
+        changed_names = list(changed_mappings)
+        return {
+            "rows": self._brand_reset_rows(
+                mappings=list(changed_mappings.values()),
+                names=changed_names,
+            ),
+            "designers": self._serialize_designers(),
+        }
 
     def delete_designer(self, designer_id: int) -> dict:
         designer = self.db.query(Designer).filter(Designer.id == int(designer_id)).one_or_none()
