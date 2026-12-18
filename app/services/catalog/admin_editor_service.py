@@ -729,9 +729,15 @@ class AdminEditorService:
 
         DesignerVisibilityService(self.db).reset_designer_state(designer)
         self.db.flush()
+        mappings = (
+            self.db.query(DesignerSourceName)
+            .options(joinedload(DesignerSourceName.designer))
+            .filter(DesignerSourceName.designer_id == int(designer.id))
+            .all()
+        )
         self._designer_editor_state_cache = None
         state_cache().invalidate()
-        return self._designer_reset_payload(designer=designer, mappings=[])
+        return self._designer_reset_payload(designer=designer, mappings=mappings)
 
     def list_taxonomy_editor_state(self) -> dict:
         cached = state_cache().get(TAXONOMY_STATE_CACHE_KEY)

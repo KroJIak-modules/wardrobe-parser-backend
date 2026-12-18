@@ -593,13 +593,17 @@ def test_reset_designer_manual_state_resets_designer_only() -> None:
         assert mapping.is_enabled is False
         assert mapping.is_admin_touched is True
 
-        service.reset_designer_manual_state(designer_id=int(designer.id))
+        result = service.reset_designer_manual_state(designer_id=int(designer.id))
         db.flush()
         assert designer.is_enabled is True
         assert designer.is_admin_touched is False
         assert mapping.is_enabled is False
         assert mapping.is_admin_touched is True
         assert db.query(Product).filter(Product.id == int(product.id)).one().visibility_status == "hidden"
+        assert len(result["rows"]) == 1
+        assert result["rows"][0]["source_brand"] == brand
+        assert result["rows"][0]["is_disabled_by_designer"] is False
+        assert result["rows"][0]["include_in_designers"] is False
     finally:
         db.rollback()
         db.close()
@@ -622,7 +626,9 @@ def test_reset_designer_manual_state_does_not_run_catalog_wide_reconcile(monkeyp
         )
         result = AdminEditorService(db).reset_designer_manual_state(designer_id=int(designer.id))
 
-        assert result["rows"] == []
+        assert [row["source_brand"] for row in result["rows"]] == [brand]
+        assert result["rows"][0]["is_disabled_by_designer"] is False
+        assert result["rows"][0]["include_in_designers"] is True
         assert result["designers"][0]["is_enabled"] is True
         assert result["designers"][0]["is_admin_touched"] is False
         assert designer.is_enabled is True
