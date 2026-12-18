@@ -73,6 +73,9 @@ class AdminDesignerEditorSourceRow(BaseModel):
     source_public_product_count: int = Field(default=0, ge=0)
     designer_name: str = Field(default="")
     include_in_designers: bool = False
+    # True — бренд выключен вместе со своим дизайнером на сайте; собственное
+    # состояние бренда при этом сохраняется до включения дизайнера.
+    is_disabled_by_designer: bool = False
     # True — администратор вручную выключил бренд; только такое состояние
     # имеет приоритет над автоматическим правилом доступности.
     is_admin_touched: bool = False

@@ -197,6 +197,16 @@ class DesignerVisibilityService:
         self.visibility.refresh_product_ids(product_ids)
         return product_ids
 
+    def reset_designer_state(self, designer: Designer) -> list[int]:
+        """Снять ручное выключение дизайнера и вернуть его на сайт."""
+        designer.is_enabled = True
+        designer.is_admin_touched = False
+        product_ids = self.product_ids_for_designer(int(designer.id))
+        if product_ids:
+            self.hold_by_designer(product_ids, held=False)
+            self.visibility.refresh_product_ids(product_ids)
+        return product_ids
+
     def enable_brand(self, mapping: DesignerSourceName) -> list[int]:
         """Явное включение бренда администратором."""
         return self.apply_brand_state(mapping, is_enabled=True, is_admin_touched=False)

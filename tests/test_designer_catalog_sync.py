@@ -573,33 +573,33 @@ def test_auto_disabled_designer_returns_with_again_badge() -> None:
         db.close()
 
 
-def test_reset_designer_manual_state_returns_brand_to_automatic_rule() -> None:
-    """Сброс ручного состояния возвращает бренд под автоматическое правило."""
+def test_reset_designer_manual_state_resets_designer_only() -> None:
+    """Сброс дизайнера снимает его ручное выключение, но не трогает бренды."""
     db = SessionLocal()
     try:
         source = _create_source(db, key="source-reset-manual")
         brand = "ZZ TEST Reset Manual"
-        _, listing = _create_sync_product(db, source=source, brand=brand, suffix="reset-manual")
-        sync = DesignerCatalogSyncService(db)
-
-        sync.reconcile(sync_product_links=True)
+        product, _ = _create_sync_product(db, source=source, brand=brand, suffix="reset-manual")
+        DesignerCatalogSyncService(db).reconcile(sync_product_links=True)
         mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).one()
         designer = db.query(Designer).filter(Designer.name == brand).one()
+        service = AdminEditorService(db)
 
-        AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=False)
+        service.set_designer_source_enabled(source_brand=brand, include_in_designers=False)
+        service.set_designer_visible(designer_id=int(designer.id), is_visible=False)
         db.flush()
+        assert designer.is_enabled is False
+        assert designer.is_admin_touched is True
         assert mapping.is_enabled is False
         assert mapping.is_admin_touched is True
 
-        # Пока бренд выключен вручную, товары не вернут его в каталог.
-        listing.orderability_status = "orderable"
-        sync.reconcile(sync_product_links=True)
-        assert mapping.is_enabled is False
-
-        AdminEditorService(db).reset_designer_manual_state(designer_id=int(designer.id))
+        service.reset_designer_manual_state(designer_id=int(designer.id))
         db.flush()
-        assert mapping.is_admin_touched is False
-        assert mapping.is_enabled is True
+        assert designer.is_enabled is True
+        assert designer.is_admin_touched is False
+        assert mapping.is_enabled is False
+        assert mapping.is_admin_touched is True
+        assert db.query(Product).filter(Product.id == int(product.id)).one().visibility_status == "hidden"
     finally:
         db.rollback()
         db.close()
@@ -610,11 +610,10 @@ def test_reset_designer_manual_state_does_not_run_catalog_wide_reconcile(monkeyp
     try:
         source = _create_source(db, key="source-fast-reset")
         brand = "ZZ TEST Fast Reset"
-        _create_sync_product(db, source=source, brand=brand, suffix="fast-reset")
+        product, _ = _create_sync_product(db, source=source, brand=brand, suffix="fast-reset")
         DesignerCatalogSyncService(db).reconcile(sync_product_links=True)
-        mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).one()
         designer = db.query(Designer).filter(Designer.name == brand).one()
-        AdminEditorService(db).set_designer_source_enabled(source_brand=brand, include_in_designers=False)
+        AdminEditorService(db).set_designer_visible(designer_id=int(designer.id), is_visible=False)
 
         monkeypatch.setattr(
             DesignerCatalogSyncService,
@@ -623,10 +622,12 @@ def test_reset_designer_manual_state_does_not_run_catalog_wide_reconcile(monkeyp
         )
         result = AdminEditorService(db).reset_designer_manual_state(designer_id=int(designer.id))
 
-        assert result["rows"][0]["source_brand"] == brand
-        assert result["rows"][0]["include_in_designers"] is True
-        assert mapping.is_enabled is True
-        assert mapping.is_admin_touched is False
+        assert result["rows"] == []
+        assert result["designers"][0]["is_enabled"] is True
+        assert result["designers"][0]["is_admin_touched"] is False
+        assert designer.is_enabled is True
+        assert designer.is_admin_touched is False
+        assert db.query(Product).filter(Product.id == int(product.id)).one().visibility_status == "visible"
     finally:
         db.rollback()
         db.close()
@@ -921,7 +922,7 @@ def test_untouched_source_brand_reenables_after_an_orderable_product_returns() -
 
 
 def test_designer_toggle_controls_site_visibility_without_changing_brands() -> None:
-    """R4: тумблер дизайнера скрывает дизайнера на сайте, бренды не трогает."""
+    """R4: выключенный дизайнер скрывает и себя, и бренды, сохраняя их правила."""
     db = SessionLocal()
     try:
         source = _create_source(db, key=f"designer-toggle-{uuid4().hex[:8]}")
@@ -943,8 +944,12 @@ def test_designer_toggle_controls_site_visibility_without_changing_brands() -> N
         assert all(item["label"] != brand for item in service.list_taxonomy_editor_state()["designer_directory"])
         from app.services.catalog.site_query_service import SiteQueryService
         assert all(entry.label != brand for entry in SiteQueryService(db).designers().entries)
-        designer_entry = next(item for item in service.list_designer_editor_state()["designers"] if item["id"] == str(designer.id))
+        editor_state = service.list_designer_editor_state()
+        designer_entry = next(item for item in editor_state["designers"] if item["id"] == str(designer.id))
         assert designer_entry["is_enabled"] is False
+        brand_row = next(item for item in editor_state["rows"] if item["source_brand"] == brand)
+        assert brand_row["include_in_designers"] is True
+        assert brand_row["is_disabled_by_designer"] is True
 
         service.set_designer_visible(designer_id=int(designer.id), is_visible=True)
         db.flush()
@@ -953,6 +958,10 @@ def test_designer_toggle_controls_site_visibility_without_changing_brands() -> N
         assert db.query(Product).filter(Product.id == int(first.id)).one().visibility_status == "visible"
         assert db.query(Product).filter(Product.id == int(second.id)).one().visibility_status == "visible"
         assert any(item["label"] == brand for item in service.list_taxonomy_editor_state()["designer_directory"])
+        brand_row = next(
+            item for item in service.list_designer_editor_state()["rows"] if item["source_brand"] == brand
+        )
+        assert brand_row["is_disabled_by_designer"] is False
     finally:
         db.rollback()
         db.close()
