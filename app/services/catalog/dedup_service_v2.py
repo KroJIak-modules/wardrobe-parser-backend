@@ -14,6 +14,7 @@ from app.repositories.catalog_dedup import CatalogDedupRepository
 from app.repositories.catalog_products import CatalogProductRepository
 from app.services.catalog.filter_assignment_service import ProductFilterAssignmentService
 from app.services.catalog.product_category_group_service import ProductCategoryGroupService
+from app.services.catalog.product_visibility_service import ProductVisibilityService
 from app.services.catalog.site_catalog_sort_price_service import SiteCatalogSortPriceService
 
 
@@ -26,6 +27,7 @@ class DedupServiceV2:
         self.decisions = CatalogDedupRepository(db)
         self.filter_assignments = ProductFilterAssignmentService(db)
         self.site_sort_prices = SiteCatalogSortPriceService(db)
+        self.visibility = ProductVisibilityService(db) if hasattr(db, "query") else None
         self.category_groups = ProductCategoryGroupService(db)
         self._designer_aliases: dict[str, str] | None = None
 
@@ -833,6 +835,13 @@ class DedupServiceV2:
         if created_product_id is not None:
             affected_ids.add(created_product_id)
         self.db.flush()
+        if created_product_id is not None:
+            visibility = getattr(self, "visibility", None)
+            if visibility is not None:
+                # Новый объединённый товар наследует ручное скрытие primary,
+                # поэтому материализуем видимость из всех причин сразу, а не
+                # оставляем его «Показан» до следующего пересчёта.
+                visibility.refresh_product_ids([int(created_product_id)])
         self.filter_assignments.enqueue_product_ids_after_commit(sorted(affected_ids))
         self.site_sort_prices.enqueue_product_ids_after_commit(sorted(affected_ids))
         return int(created_product_id or primary_product_id)
@@ -937,6 +946,16 @@ class DedupServiceV2:
                 raise ValidationError("Объединенный товар не найден")
             self.products.delete_product_hard(created_product_id)
             affected_ids.add(created_product_id)
+        restored_product_ids = [
+            int(snapshot["product_id"])
+            for snapshot in product_snapshots
+            if int(snapshot["product_id"]) in affected_ids
+        ]
+        visibility = getattr(self, "visibility", None)
+        if visibility is not None and restored_product_ids:
+            # Откат возвращает ручное скрытие из снимка; статус видимости
+            # должен снова соответствовать флагу и правилам группы.
+            visibility.refresh_product_ids(restored_product_ids)
         self.filter_assignments.enqueue_product_ids_after_commit(sorted(affected_ids))
         self.site_sort_prices.enqueue_product_ids_after_commit(sorted(affected_ids))
 

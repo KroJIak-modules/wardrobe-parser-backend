@@ -301,6 +301,7 @@ class ProductWriteService:
             presentation.description_html = None
             presentation.description_visibility = None
         self.db.flush()
+        self.visibility.refresh_product_ids([int(product.id)])
 
     def _choose_primary_product_id_for_snapshot(self, *, snapshot: dict[str, Any], child_product_ids: list[int]) -> int | None:
         preferred_primary_listing_id = self._int_or_none(snapshot.get("primary_listing_id"))
@@ -1360,6 +1361,7 @@ class ProductWriteService:
         if not self._rewrite_combine_component_after_delete(product_id=int(product_id), affected_product_ids=affected_product_ids):
             self._delete_product_storage(product_id=int(product_id), affected_product_ids=affected_product_ids)
         DesignerCatalogSyncService(self.db).reconcile(sync_product_links=False)
+        self.visibility.refresh_product_ids(sorted(affected_product_ids))
         self.filter_assignments.enqueue_product_ids_after_commit(sorted(affected_product_ids))
         self.site_sort_prices.enqueue_product_ids_after_commit(sorted(affected_product_ids))
 
@@ -1512,6 +1514,7 @@ class ProductWriteService:
             self.db.delete(product)
             self.db.flush()
             DesignerCatalogSyncService(self.db).reconcile(sync_product_links=True)
+            self.visibility.refresh_product_ids(sorted(affected_product_ids))
             self.filter_assignments.enqueue_product_ids_after_commit(affected_product_ids)
             self.site_sort_prices.enqueue_product_ids_after_commit(affected_product_ids)
             return int(detached.id)
@@ -1520,6 +1523,7 @@ class ProductWriteService:
             product.primary_listing_id = int(remaining_memberships[0].listing_id)
         self.db.flush()
         DesignerCatalogSyncService(self.db).reconcile(sync_product_links=True)
+        self.visibility.refresh_product_ids(sorted(affected_product_ids))
         self.filter_assignments.enqueue_product_ids_after_commit(affected_product_ids)
         self.site_sort_prices.enqueue_product_ids_after_commit(affected_product_ids)
         return int(detached.id)
