@@ -7,7 +7,7 @@ from typing import Literal
 
 from sqlalchemy.orm import Session
 
-from app.models import FilterAssignmentRuntimeState, Product, ProductFilterAssignment
+from app.models import Filter, FilterAssignmentRuntimeState, FilterManualProduct, Product, ProductFilterAssignment
 from app.repositories.catalog_filter_assignments import CatalogFilterAssignmentRepository
 from app.repositories.catalog_products import CatalogProductRepository
 from app.repositories.catalog_taxonomy import CatalogTaxonomyRepository
@@ -329,9 +329,16 @@ class ProductFilterAssignmentService:
         best: _AssignmentResult | None = None
         best_filter_id = 0
         for spec in filter_specs:
-            if spec.restrict_by_gender and spec.allowed_genders is not None and product_gender not in spec.allowed_genders:
-                continue
             manual_rank = 1 if int(product.id) in spec.manual_product_ids else 0
+            # Ручное закрепление товара в разделе сильнее ограничения по полу:
+            # администратор явно выбрал этот раздел для товара.
+            if (
+                manual_rank == 0
+                and spec.restrict_by_gender
+                and spec.allowed_genders is not None
+                and product_gender not in spec.allowed_genders
+            ):
+                continue
             matched_local_keywords = [
                 keyword
                 for keyword in spec.local_keywords
@@ -447,7 +454,70 @@ class ProductFilterAssignmentService:
             self.enqueue_product_ids_after_commit(collected_ids)
         return len(collected_ids)
 
-    def refresh_current_revision_product_ids(self, product_ids: set[int] | list[int] | tuple[int, ...]) -> int:
+    def stale_manual_assignment_product_ids(self) -> list[int]:
+        state = self.assignments.get_runtime_state(for_update=False)
+        revision = int(getattr(state, "applied_revision", 0) or 0)
+        if revision <= 0:
+            return []
+        manual_rows = (
+            self.db.query(FilterManualProduct.product_id, Filter.slug)
+            .join(Filter, Filter.id == FilterManualProduct.filter_id)
+            .join(Product, Product.id == FilterManualProduct.product_id)
+            .filter(Filter.is_enabled.is_(True))
+            .filter(Product.lifecycle_status == "active")
+            .all()
+        )
+        manual_slugs_by_product: dict[int, set[str]] = {}
+        for product_id, slug in manual_rows:
+            normalized_slug = str(slug or "").strip()
+            if int(product_id or 0) <= 0 or not normalized_slug:
+                continue
+            manual_slugs_by_product.setdefault(int(product_id), set()).add(normalized_slug)
+
+        stale_ids: set[int] = set()
+        if manual_slugs_by_product:
+            assignment_rows = (
+                self.db.query(
+                    ProductFilterAssignment.product_id,
+                    ProductFilterAssignment.filter_slug,
+                    ProductFilterAssignment.manual_rank,
+                )
+                .filter(ProductFilterAssignment.revision == revision)
+                .filter(ProductFilterAssignment.product_id.in_(list(manual_slugs_by_product)))
+                .all()
+            )
+            assignments_by_product = {
+                int(product_id): (str(slug or "").strip(), int(manual_rank or 0))
+                for product_id, slug, manual_rank in assignment_rows
+            }
+            for product_id, manual_slugs in manual_slugs_by_product.items():
+                assignment = assignments_by_product.get(product_id)
+                if (
+                    assignment is None
+                    or assignment[1] != 1
+                    or assignment[0] not in manual_slugs
+                ):
+                    stale_ids.add(product_id)
+
+        rank_one_rows = (
+            self.db.query(ProductFilterAssignment.product_id, ProductFilterAssignment.filter_slug)
+            .filter(ProductFilterAssignment.revision == revision)
+            .filter(ProductFilterAssignment.manual_rank == 1)
+            .all()
+        )
+        for product_id, slug in rank_one_rows:
+            normalized_product_id = int(product_id or 0)
+            normalized_slug = str(slug or "").strip()
+            if normalized_slug not in manual_slugs_by_product.get(normalized_product_id, set()):
+                stale_ids.add(normalized_product_id)
+        return sorted(product_id for product_id in stale_ids if product_id > 0)
+
+    def refresh_current_revision_product_ids(
+        self,
+        product_ids: set[int] | list[int] | tuple[int, ...],
+        *,
+        commit: bool = True,
+    ) -> int:
         normalized_ids = sorted({int(product_id) for product_id in product_ids if int(product_id) > 0})
         state = self.assignments.get_or_create_runtime_state(for_update=True)
         current_revision = int(state.applied_revision or 0)
@@ -458,11 +528,23 @@ class ProductFilterAssignmentService:
             revision=current_revision,
             product_ids=normalized_ids,
         )
-        self.db.commit()
-        if normalized_ids:
-            from app.services.settings.weight_rule_service import WeightRuleService
+        if commit:
+            self.db.commit()
+            if normalized_ids:
+                from app.services.settings.weight_rule_service import WeightRuleService
 
-            WeightRuleService(self.db).enqueue_product_ids(normalized_ids)
+                WeightRuleService(self.db).enqueue_product_ids(normalized_ids)
+            return applied
+        self.db.flush()
+        if normalized_ids:
+            from app.core.session_hooks import register_after_commit
+
+            def _enqueue_weight_recalc() -> None:
+                from app.services.settings.weight_rule_service import WeightRuleService
+
+                WeightRuleService(self.db).enqueue_product_ids(normalized_ids)
+
+            register_after_commit(self.db, _enqueue_weight_recalc)
         return applied
 
     def rebuild_pending_revision(self, *, batch_size: int) -> int:

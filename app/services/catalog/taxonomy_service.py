@@ -43,6 +43,8 @@ from app.services.catalog.showcase_state_cache import state_cache
 class _FilterAssignmentUpdatePlan:
     mode: Literal["none", "partial", "full"]
     filter_slugs: tuple[str, ...] = ()
+    manual_only: bool = False
+    product_ids: tuple[int, ...] = ()
 
 
 class TaxonomyService:
@@ -228,9 +230,14 @@ class TaxonomyService:
             showcase_categories=self._sort_showcase_categories(showcase_categories),
         )
 
-    def _prepare_payload(self, payload: TaxonomyState) -> TaxonomyState:
+    def _prepare_payload(
+        self,
+        payload: TaxonomyState,
+    ) -> tuple[TaxonomyState, dict[str, str | None], dict[str, str | None]]:
         filter_slug_aliases: dict[str, str] = {}
         catalog_slug_aliases: dict[str, str] = {}
+        filter_old_slug_by_new_slug: dict[str, str | None] = {}
+        catalog_old_slug_by_new_slug: dict[str, str | None] = {}
         used_filter_slugs: set[str] = set()
         used_catalog_slugs: set[str] = set()
 
@@ -255,6 +262,7 @@ class TaxonomyService:
                 if old_slug:
                     filter_slug_aliases[old_slug] = new_slug
                 filter_slug_aliases[new_slug] = new_slug
+                filter_old_slug_by_new_slug[new_slug] = old_slug
                 children = rewrite_nodes(node.children)
                 is_multifilter = bool(children)
                 out.append(
@@ -310,6 +318,7 @@ class TaxonomyService:
             if old_slug:
                 catalog_slug_aliases[old_slug] = new_slug
             catalog_slug_aliases[new_slug] = new_slug
+            catalog_old_slug_by_new_slug[new_slug] = old_slug
             prepared_catalogs.append(
                 TaxonomyCustomCatalog(
                     slug=new_slug,
@@ -341,10 +350,14 @@ class TaxonomyService:
                     attachments=self._sanitize_showcase_attachments(showcase_category.code, attachments),
                 )
             )
-        return TaxonomyState(
-            filters=prepared_filters,
-            custom_catalogs=prepared_catalogs,
-            showcase_categories=self._sort_showcase_categories(prepared_showcase),
+        return (
+            TaxonomyState(
+                filters=prepared_filters,
+                custom_catalogs=prepared_catalogs,
+                showcase_categories=self._sort_showcase_categories(prepared_showcase),
+            ),
+            filter_old_slug_by_new_slug,
+            catalog_old_slug_by_new_slug,
         )
 
     def _coerce_write_payload(self, payload: TaxonomyWriteState) -> TaxonomyState:
@@ -623,29 +636,75 @@ class TaxonomyService:
         )
         if not changed_leaf_slugs:
             return _FilterAssignmentUpdatePlan(mode="none")
+        manual_only = True
+        affected_product_ids: set[int] = set()
+        for slug in changed_leaf_slugs:
+            current_signature = current_leaf_rules.get(slug) or ()
+            next_signature = next_leaf_rules.get(slug) or ()
+            # Первые четыре поля — правила сопоставления. Если менялись
+            # только ручные товары, пересчитываем лишь затронутые товары.
+            if current_signature[:4] != next_signature[:4]:
+                manual_only = False
+                break
+            current_manual = set(current_signature[4]) if len(current_signature) > 4 else set()
+            next_manual = set(next_signature[4]) if len(next_signature) > 4 else set()
+            # Пересчитываем все ручные товары затронутого фильтра: так
+            # заодно исправляются старые расхождения в назначениях.
+            affected_product_ids.update(current_manual)
+            affected_product_ids.update(next_manual)
+        if manual_only:
+            return _FilterAssignmentUpdatePlan(
+                mode="partial",
+                filter_slugs=changed_leaf_slugs,
+                manual_only=True,
+                product_ids=tuple(sorted(affected_product_ids)),
+            )
         return _FilterAssignmentUpdatePlan(mode="partial", filter_slugs=changed_leaf_slugs)
 
     def _schedule_filter_assignment_update(self, plan: _FilterAssignmentUpdatePlan) -> None:
-        if plan.mode == "none":
-            return
         assignments = ProductFilterAssignmentService(self.db)
         runtime_state = assignments.get_runtime_state()
         target_revision = int(runtime_state.target_revision or 0)
         applied_revision = int(runtime_state.applied_revision or 0)
-        if runtime_state.rebuild_started_at is not None:
+        rebuild_running = runtime_state.rebuild_started_at is not None
+        rebuild_pending = target_revision > applied_revision
+
+        if plan.mode == "none":
+            if applied_revision > 0:
+                stale_ids = assignments.stale_manual_assignment_product_ids()
+                if stale_ids:
+                    assignments.refresh_current_revision_product_ids(stale_ids, commit=False)
+            return
+
+        # Ручные изменения применяем сразу в текущей ревизии, чтобы админка
+        # видела назначение без ожидания фоновой очереди. Остальные правила
+        # (ключевые слова, пол, включение фильтра) требуют прохода по каталогу.
+        if plan.mode == "partial" and plan.manual_only and applied_revision > 0:
+            affected_ids = set(plan.product_ids)
+            affected_ids.update(assignments.stale_manual_assignment_product_ids())
+            if affected_ids:
+                assignments.refresh_current_revision_product_ids(sorted(affected_ids), commit=False)
+
+        if rebuild_running:
             assignments.request_full_rebuild()
             return
-        if target_revision > applied_revision:
+        if rebuild_pending:
+            if plan.manual_only:
+                # Пересчёт уже в очереди мог успеть прочитать старую таксономию.
+                # Новый target заставит его перечитать состояние после правки.
+                assignments.request_full_rebuild()
             return
         if plan.mode == "full" or applied_revision <= 0:
             assignments.request_full_rebuild()
+            return
+        if plan.manual_only:
             return
         assignments.enqueue_all_active_product_ids_after_commit()
 
     def replace_state(self, payload: TaxonomyState, *, commit: bool = True) -> TaxonomyState:
         """Replace editable taxonomy state within the caller's transaction."""
         current_state = self.get_state()
-        prepared = self._prepare_payload(payload)
+        prepared, filter_old_slug_by_new_slug, catalog_old_slug_by_new_slug = self._prepare_payload(payload)
         filter_assignment_update_plan = self._build_filter_assignment_update_plan(
             current_state=current_state,
             next_state=prepared,
@@ -657,74 +716,266 @@ class TaxonomyService:
                 for item in self.repo.list_filters()
                 if str(item.slug or "").strip()
             }
-            self.repo.clear_editable_state()
-            self.repo.flush()
+            existing_filters = self.repo.list_filters()
+            existing_filter_by_slug = {str(item.slug): item for item in existing_filters}
+            existing_nodes_by_filter_id = {
+                int(node.filter_id): node
+                for node in self.repo.list_filter_nodes()
+            }
+            existing_catalogs = self.repo.list_custom_catalogs()
+            existing_catalog_by_slug = {str(item.slug): item for item in existing_catalogs}
+            seeded_categories = {
+                str(category.code): category
+                for category in self.repo.list_showcase_categories()
+            }
+            for showcase_category in prepared.showcase_categories:
+                if str(showcase_category.code).strip() not in seeded_categories:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=f"Unknown showcase category code: {showcase_category.code}",
+                    )
+
+            filter_entries: list[tuple[str, str | None, int, TaxonomyFilterNode, Filter | None]] = []
+
+            def collect_filter_entries(nodes: list[TaxonomyFilterNode], parent_slug: str | None) -> None:
+                for position, node in enumerate(nodes, start=1):
+                    slug = str(node.slug).strip()
+                    old_slug = filter_old_slug_by_new_slug.get(slug)
+                    entity = existing_filter_by_slug.get(old_slug) if old_slug else None
+                    if entity is None:
+                        # Фронтенд мог не успеть получить новый slug/id только
+                        # что созданного фильтра — сохраняем сущность по slug.
+                        entity = existing_filter_by_slug.get(slug)
+                    filter_entries.append((slug, parent_slug, position, node, entity))
+                    collect_filter_entries(node.children, slug)
+
+            collect_filter_entries(prepared.filters, None)
+            matched_filter_ids = {
+                int(entity.id)
+                for *_, entity in filter_entries
+                if entity is not None
+            }
+
+            catalog_entries: list[tuple[str, TaxonomyCustomCatalog, CustomCatalog | None]] = []
+            for catalog in prepared.custom_catalogs:
+                slug = str(catalog.slug).strip()
+                old_slug = catalog_old_slug_by_new_slug.get(slug)
+                entity = existing_catalog_by_slug.get(old_slug) if old_slug else None
+                if entity is None:
+                    entity = existing_catalog_by_slug.get(slug)
+                catalog_entries.append((slug, catalog, entity))
+            matched_catalog_ids = {
+                int(entity.id)
+                for *_, entity in catalog_entries
+                if entity is not None
+            }
+
+            # Связи витрины пересобираем целиком: их немного, а скрытые узлы
+            # ссылаются на узлы фильтров, которые теперь сохраняют свои id.
+            self.db.query(ShowcaseCategoryAttachmentHiddenNode).delete(synchronize_session=False)
+            self.db.query(ShowcaseCategoryAttachment).delete(synchronize_session=False)
+            self.db.flush()
+
+            # Сначала отвязываем сохраняемые узлы, чтобы удаление старых
+            # фильтров и перестановка позиций не нарушили уникальные ключи.
+            for filter_id in matched_filter_ids:
+                node_entity = existing_nodes_by_filter_id.get(filter_id)
+                if node_entity is not None:
+                    node_entity.parent_node_id = None
+                    node_entity.position = -int(node_entity.id)
+            self.db.flush()
+
+            removed_filter_ids = [
+                int(entity.id)
+                for entity in existing_filters
+                if int(entity.id) not in matched_filter_ids
+            ]
+            if removed_filter_ids:
+                self.db.query(Filter).filter(Filter.id.in_(removed_filter_ids)).delete(synchronize_session=False)
+            removed_catalog_ids = [
+                int(entity.id)
+                for entity in existing_catalogs
+                if int(entity.id) not in matched_catalog_ids
+            ]
+            if removed_catalog_ids:
+                self.db.query(CustomCatalog).filter(CustomCatalog.id.in_(removed_catalog_ids)).delete(
+                    synchronize_session=False
+                )
+            self.db.flush()
+
+            reserved_filter_slugs = set(existing_filter_by_slug) | {
+                slug for slug, *_ in filter_entries
+            }
+            for slug, _, _, _, entity in filter_entries:
+                if entity is None or str(entity.slug) == slug:
+                    continue
+                base = f"__tmp_filter_{int(entity.id)}"
+                candidate = base
+                index = 2
+                while candidate in reserved_filter_slugs:
+                    candidate = f"{base}_{index}"
+                    index += 1
+                reserved_filter_slugs.add(candidate)
+                entity.slug = candidate
+            reserved_catalog_slugs = set(existing_catalog_by_slug) | {
+                slug for slug, _, _ in catalog_entries
+            }
+            for slug, _, entity in catalog_entries:
+                if entity is None or str(entity.slug) == slug:
+                    continue
+                base = f"__tmp_catalog_{int(entity.id)}"
+                candidate = base
+                index = 2
+                while candidate in reserved_catalog_slugs:
+                    candidate = f"{base}_{index}"
+                    index += 1
+                reserved_catalog_slugs.add(candidate)
+                entity.slug = candidate
+            self.db.flush()
 
             filter_entity_by_slug: dict[str, Filter] = {}
             filter_node_by_slug: dict[str, FilterNode] = {}
 
-            def create_filter_nodes(nodes: list[TaxonomyFilterNode], parent_node: FilterNode | None) -> None:
-                for position, node in enumerate(nodes, start=1):
+            def sync_keyword_rows(
+                existing_rows: list,
+                model,
+                *,
+                filter_id: int,
+                desired_values: list[str],
+            ) -> None:
+                desired = set(desired_values)
+                existing_by_value = {str(row.keyword): row for row in existing_rows}
+                for value, row in existing_by_value.items():
+                    if value not in desired:
+                        self.db.delete(row)
+                for value in desired_values:
+                    if value not in existing_by_value:
+                        self.db.add(model(filter_id=filter_id, keyword=value))
+
+            for slug, parent_slug, position, node, entity in filter_entries:
+                is_new = entity is None
+                if entity is None:
                     entity = Filter(
                         title=str(node.title).strip(),
                         display_title=(str(node.display_title).strip() if node.display_title else None),
-                        slug=str(node.slug).strip(),
+                        slug=slug,
                         node_kind=str(node.node_kind).strip() or "filter",
-                        mobile_menu_group_code=mobile_group_code_by_slug.get(str(node.slug).strip()),
+                        mobile_menu_group_code=mobile_group_code_by_slug.get(slug),
                         default_weight_rule_id=(
                             int(node.default_weight_rule_id)
                             if node.default_weight_rule_id is not None
-                            else current_default_weight_rule_id_by_slug.get(str(node.slug).strip())
+                            else current_default_weight_rule_id_by_slug.get(slug)
                         ),
                         is_enabled=bool(node.is_enabled),
                         restrict_by_gender=bool(node.restrict_by_gender),
                     )
                     self.repo.add(entity)
                     self.repo.flush()
-                    filter_entity_by_slug[entity.slug] = entity
+                else:
+                    entity.title = str(node.title).strip()
+                    entity.display_title = (str(node.display_title).strip() if node.display_title else None)
+                    entity.slug = slug
+                    entity.node_kind = str(node.node_kind).strip() or "filter"
+                    entity.mobile_menu_group_code = mobile_group_code_by_slug.get(slug)
+                    if node.default_weight_rule_id is not None:
+                        entity.default_weight_rule_id = int(node.default_weight_rule_id)
+                    entity.is_enabled = bool(node.is_enabled)
+                    entity.restrict_by_gender = bool(node.restrict_by_gender)
+                filter_entity_by_slug[slug] = entity
 
-                    filter_node = FilterNode(
+                parent_node = filter_node_by_slug.get(parent_slug) if parent_slug else None
+                node_entity = None if is_new else existing_nodes_by_filter_id.get(int(entity.id))
+                if node_entity is None:
+                    node_entity = FilterNode(
                         filter_id=int(entity.id),
                         parent_node_id=(int(parent_node.id) if parent_node is not None else None),
                         position=position,
                     )
-                    self.repo.add(filter_node)
-                    self.repo.flush()
-                    filter_node_by_slug[entity.slug] = filter_node
+                    self.repo.add(node_entity)
+                else:
+                    node_entity.parent_node_id = (int(parent_node.id) if parent_node is not None else None)
+                    node_entity.position = position
+                self.repo.flush()
+                filter_node_by_slug[slug] = node_entity
 
+                desired_local_keywords = self._clean_text_list(node.local_category_keywords)
+                desired_title_keywords = self._clean_text_list(node.title_keywords)
+                desired_manual_ids = self._clean_int_list(node.manual_product_ids)
+                if is_new:
                     self.repo.add_all(
                         FilterLocalCategoryKeyword(filter_id=int(entity.id), keyword=keyword)
-                        for keyword in self._clean_text_list(node.local_category_keywords)
+                        for keyword in desired_local_keywords
                     )
                     self.repo.add_all(
                         FilterTitleKeyword(filter_id=int(entity.id), keyword=keyword)
-                        for keyword in self._clean_text_list(node.title_keywords)
+                        for keyword in desired_title_keywords
                     )
                     self.repo.add_all(
                         FilterManualProduct(filter_id=int(entity.id), product_id=product_id)
-                        for product_id in self._clean_int_list(node.manual_product_ids)
+                        for product_id in desired_manual_ids
                     )
-                    create_filter_nodes(node.children, filter_node)
-
-            create_filter_nodes(prepared.filters, parent_node=None)
+                else:
+                    sync_keyword_rows(
+                        list(entity.local_category_keywords),
+                        FilterLocalCategoryKeyword,
+                        filter_id=int(entity.id),
+                        desired_values=desired_local_keywords,
+                    )
+                    sync_keyword_rows(
+                        list(entity.title_keywords),
+                        FilterTitleKeyword,
+                        filter_id=int(entity.id),
+                        desired_values=desired_title_keywords,
+                    )
+                    desired_manual_set = set(desired_manual_ids)
+                    existing_manual_by_id = {
+                        int(link.product_id): link
+                        for link in entity.manual_products
+                    }
+                    for product_id, link in existing_manual_by_id.items():
+                        if product_id not in desired_manual_set:
+                            self.db.delete(link)
+                    for product_id in desired_manual_ids:
+                        if product_id not in existing_manual_by_id:
+                            self.db.add(FilterManualProduct(filter_id=int(entity.id), product_id=product_id))
 
             custom_catalog_entity_by_slug: dict[str, CustomCatalog] = {}
-            for catalog in prepared.custom_catalogs:
-                entity = CustomCatalog(
-                    title=str(catalog.title).strip(),
-                    description=(str(catalog.description).strip() if catalog.description else None),
-                    slug=str(catalog.slug).strip(),
-                    is_enabled=bool(catalog.is_enabled),
-                )
-                self.repo.add(entity)
-                self.repo.flush()
-                custom_catalog_entity_by_slug[entity.slug] = entity
-                self.repo.add_all(
-                    CustomCatalogProduct(catalog_id=int(entity.id), product_id=product_id)
-                    for product_id in self._clean_int_list(catalog.product_ids)
-                )
+            for slug, catalog, entity in catalog_entries:
+                is_new = entity is None
+                if entity is None:
+                    entity = CustomCatalog(
+                        title=str(catalog.title).strip(),
+                        description=(str(catalog.description).strip() if catalog.description else None),
+                        slug=slug,
+                        is_enabled=bool(catalog.is_enabled),
+                    )
+                    self.repo.add(entity)
+                    self.repo.flush()
+                else:
+                    entity.title = str(catalog.title).strip()
+                    entity.description = (str(catalog.description).strip() if catalog.description else None)
+                    entity.slug = slug
+                    entity.is_enabled = bool(catalog.is_enabled)
+                custom_catalog_entity_by_slug[slug] = entity
+                desired_product_ids = self._clean_int_list(catalog.product_ids)
+                if is_new:
+                    self.repo.add_all(
+                        CustomCatalogProduct(catalog_id=int(entity.id), product_id=product_id)
+                        for product_id in desired_product_ids
+                    )
+                else:
+                    desired_product_set = set(desired_product_ids)
+                    existing_by_product_id = {
+                        int(link.product_id): link
+                        for link in entity.products
+                    }
+                    for product_id, link in existing_by_product_id.items():
+                        if product_id not in desired_product_set:
+                            self.db.delete(link)
+                    for product_id in desired_product_ids:
+                        if product_id not in existing_by_product_id:
+                            self.db.add(CustomCatalogProduct(catalog_id=int(entity.id), product_id=product_id))
 
-            seeded_categories = {str(category.code): category for category in self.repo.list_showcase_categories()}
             for showcase_category in prepared.showcase_categories:
                 category_entity = seeded_categories.get(str(showcase_category.code).strip())
                 if category_entity is None:
@@ -756,6 +1007,10 @@ class TaxonomyService:
                         for hidden_slug in self._clean_text_list(attachment.hidden_filter_slugs)
                     )
 
+            self.repo.flush()
+            # Сбрасываем загруженные коллекции, чтобы сервис назначений увидел
+            # актуальные ручные товары и правила в этой же транзакции.
+            self.db.expire_all()
             self._schedule_filter_assignment_update(filter_assignment_update_plan)
             # Таксономия изменилась — состояние витрины пересчитать заново.
             state_cache().invalidate()
