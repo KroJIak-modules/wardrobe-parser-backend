@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.models import Designer, DesignerSourceName, Product, ProductListing, ProductPresentation, SourceSetting
 from app.services.catalog.designer_support import normalize_designer_text, slugify_designer_name
+from app.services.catalog.designer_visibility_service import DesignerVisibilityService
 from app.services.catalog.catalog_presence_service import CatalogPresenceService
 from app.services.catalog.public_product_policy import public_product_candidate_condition, public_product_condition
 from app.services.catalog.product_visibility_service import ProductVisibilityService
@@ -284,6 +285,19 @@ class DesignerCatalogSyncService:
                 if bool(mapping.is_enabled) != next_is_enabled:
                     visibility_source_names.add(source_name)
                     mapping.is_enabled = next_is_enabled
+                    if next_is_enabled:
+                        # Автоправило вернуло бренд: удержания от прежнего
+                        # личного раскрытия больше не должны прятать товары.
+                        visibility_service = DesignerVisibilityService(self.db)
+                        visibility_service.hold_by_brand(
+                            visibility_service.product_ids_for_brand(source_name),
+                            held=False,
+                        )
+                # Автоматическое правило не оставляет ручных меток: флаг
+                # означает только ручной запрет, иначе авто-выключение
+                # превратилось бы в ручной запрет и brand остался бы выключен.
+                if mapping.is_admin_touched:
+                    mapping.is_admin_touched = False
             elif bool(mapping.is_admin_touched) and not bool(mapping.is_enabled):
                 mapping.is_enabled = False
 

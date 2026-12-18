@@ -918,3 +918,205 @@ def test_untouched_source_brand_reenables_after_an_orderable_product_returns() -
     finally:
         db.rollback()
         db.close()
+
+
+def test_designer_toggle_controls_site_visibility_without_changing_brands() -> None:
+    """R4: тумблер дизайнера скрывает дизайнера на сайте, бренды не трогает."""
+    db = SessionLocal()
+    try:
+        source = _create_source(db, key=f"designer-toggle-{uuid4().hex[:8]}")
+        brand = f"ZZ TEST Designer Toggle {uuid4().hex[:8]}"
+        first, _ = _create_sync_product(db, source=source, brand=brand, suffix="toggle-one")
+        second, _ = _create_sync_product(db, source=source, brand=brand, suffix="toggle-two")
+        DesignerCatalogSyncService(db).reconcile(sync_product_links=True)
+
+        mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).one()
+        designer = db.query(Designer).filter(Designer.name == brand).one()
+        service = AdminEditorService(db)
+
+        service.set_designer_visible(designer_id=int(designer.id), is_visible=False)
+        db.flush()
+        assert mapping.is_enabled is True
+        assert designer.is_enabled is False
+        assert db.query(Product).filter(Product.id == int(first.id)).one().visibility_status == "hidden"
+        assert db.query(Product).filter(Product.id == int(second.id)).one().visibility_status == "hidden"
+        assert all(item["label"] != brand for item in service.list_taxonomy_editor_state()["designer_directory"])
+        from app.services.catalog.site_query_service import SiteQueryService
+        assert all(entry.label != brand for entry in SiteQueryService(db).designers().entries)
+        designer_entry = next(item for item in service.list_designer_editor_state()["designers"] if item["id"] == str(designer.id))
+        assert designer_entry["is_enabled"] is False
+
+        service.set_designer_visible(designer_id=int(designer.id), is_visible=True)
+        db.flush()
+        assert mapping.is_enabled is True
+        assert designer.is_enabled is True
+        assert db.query(Product).filter(Product.id == int(first.id)).one().visibility_status == "visible"
+        assert db.query(Product).filter(Product.id == int(second.id)).one().visibility_status == "visible"
+        assert any(item["label"] == brand for item in service.list_taxonomy_editor_state()["designer_directory"])
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_revealing_one_brand_product_enables_brand_but_holds_other_products() -> None:
+    db = SessionLocal()
+    try:
+        source = _create_source(db, key=f"brand-reveal-{uuid4().hex[:8]}")
+        brand = f"ZZ TEST Brand Reveal {uuid4().hex[:8]}"
+        revealed, _ = _create_sync_product(db, source=source, brand=brand, suffix="reveal-one")
+        held, _ = _create_sync_product(db, source=source, brand=brand, suffix="reveal-two")
+        manual, _ = _create_sync_product(db, source=source, brand=brand, suffix="reveal-manual")
+        manual.is_manually_hidden = True
+        DesignerCatalogSyncService(db).reconcile(sync_product_links=True)
+        mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).one()
+        service = AdminEditorService(db)
+
+        service.set_designer_source_enabled(source_brand=brand, include_in_designers=False)
+        db.flush()
+        assert db.query(Product).filter(Product.id == int(revealed.id)).one().visibility_status == "hidden"
+
+        ProductWriteService(db).update_product(
+            product_id=int(revealed.id),
+            payload={"visibility_status": "visible"},
+        )
+        db.flush()
+        db.expire_all()
+        assert mapping.is_enabled is True
+        assert mapping.is_admin_touched is False
+        assert db.query(Product).filter(Product.id == int(revealed.id)).one().visibility_status == "visible"
+        held_after_reveal = db.query(Product).filter(Product.id == int(held.id)).one()
+        assert held_after_reveal.visibility_status == "hidden"
+        assert held_after_reveal.is_held_by_brand is True
+        assert db.query(Product).filter(Product.id == int(manual.id)).one().visibility_status == "hidden"
+
+        service.set_designer_source_enabled(source_brand=brand, include_in_designers=True)
+        db.flush()
+        db.expire_all()
+        assert db.query(Product).filter(Product.id == int(revealed.id)).one().visibility_status == "visible"
+        held_after_enable = db.query(Product).filter(Product.id == int(held.id)).one()
+        assert held_after_enable.visibility_status == "visible"
+        assert held_after_enable.is_held_by_brand is False
+        manual_after_enable = db.query(Product).filter(Product.id == int(manual.id)).one()
+        assert manual_after_enable.visibility_status == "hidden"
+        assert manual_after_enable.is_manually_hidden is True
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_revealing_one_designer_product_enables_designer_but_holds_other_products() -> None:
+    db = SessionLocal()
+    try:
+        source = _create_source(db, key=f"designer-reveal-{uuid4().hex[:8]}")
+        brand = f"ZZ TEST Designer Reveal {uuid4().hex[:8]}"
+        revealed, _ = _create_sync_product(db, source=source, brand=brand, suffix="designer-reveal-one")
+        held, _ = _create_sync_product(db, source=source, brand=brand, suffix="designer-reveal-two")
+        DesignerCatalogSyncService(db).reconcile(sync_product_links=True)
+        mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).one()
+        designer = db.query(Designer).filter(Designer.name == brand).one()
+        service = AdminEditorService(db)
+
+        service.set_designer_visible(designer_id=int(designer.id), is_visible=False)
+        db.flush()
+        assert mapping.is_enabled is True
+
+        ProductWriteService(db).update_product(
+            product_id=int(revealed.id),
+            payload={"visibility_status": "visible"},
+        )
+        db.flush()
+        db.expire_all()
+        assert designer.is_enabled is True
+        assert mapping.is_enabled is True
+        assert db.query(Product).filter(Product.id == int(revealed.id)).one().visibility_status == "visible"
+        held_after_reveal = db.query(Product).filter(Product.id == int(held.id)).one()
+        assert held_after_reveal.visibility_status == "hidden"
+        assert held_after_reveal.is_held_by_designer is True
+
+        service.set_designer_visible(designer_id=int(designer.id), is_visible=True)
+        db.flush()
+        db.expire_all()
+        held_after_enable = db.query(Product).filter(Product.id == int(held.id)).one()
+        assert held_after_enable.visibility_status == "visible"
+        assert held_after_enable.is_held_by_designer is False
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_reset_single_source_brand_keeps_other_manual_bans() -> None:
+    db = SessionLocal()
+    try:
+        source = _create_source(db, key=f"reset-single-{uuid4().hex[:8]}")
+        first_brand = f"ZZ TEST Reset One {uuid4().hex[:8]}"
+        second_brand = f"ZZ TEST Reset Two {uuid4().hex[:8]}"
+        first_product, _ = _create_sync_product(db, source=source, brand=first_brand, suffix="reset-one")
+        second_product, _ = _create_sync_product(db, source=source, brand=second_brand, suffix="reset-two")
+        DesignerCatalogSyncService(db).reconcile(sync_product_links=True)
+        service = AdminEditorService(db)
+        service.set_designer_source_enabled(source_brand=first_brand, include_in_designers=False)
+        service.set_designer_source_enabled(source_brand=second_brand, include_in_designers=False)
+
+        service.reset_designer_source(source_brand=first_brand)
+        db.flush()
+        first_mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == first_brand).one()
+        second_mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == second_brand).one()
+        assert first_mapping.is_enabled is True
+        assert first_mapping.is_admin_touched is False
+        assert second_mapping.is_enabled is False
+        assert second_mapping.is_admin_touched is True
+        assert db.query(Product).filter(Product.id == int(first_product.id)).one().visibility_status == "visible"
+        assert db.query(Product).filter(Product.id == int(second_product.id)).one().visibility_status == "hidden"
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_delete_designer_preserves_manual_brand_ban() -> None:
+    """R9: удаление дизайнера не снимает ручные запреты его брендов."""
+    db = SessionLocal()
+    try:
+        source = _create_source(db, key=f"delete-manual-ban-{uuid4().hex[:8]}")
+        brand = f"ZZ TEST Delete Manual Ban {uuid4().hex[:8]}"
+        _create_sync_product(db, source=source, brand=brand, suffix="delete-manual-ban")
+        DesignerCatalogSyncService(db).reconcile(sync_product_links=True)
+        service = AdminEditorService(db)
+        service.set_designer_source_enabled(source_brand=brand, include_in_designers=False)
+        designer = db.query(Designer).filter(Designer.name == brand).one()
+
+        service.delete_designer(int(designer.id))
+        db.flush()
+        mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).one()
+        assert mapping.is_enabled is False
+        assert mapping.is_admin_touched is True
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_revealing_product_hidden_by_source_does_not_enable_brand() -> None:
+    db = SessionLocal()
+    try:
+        source = _create_source(db, key=f"source-blocks-reveal-{uuid4().hex[:8]}")
+        brand = f"ZZ TEST Source Blocks Reveal {uuid4().hex[:8]}"
+        product, _ = _create_sync_product(db, source=source, brand=brand, suffix="source-blocks-reveal")
+        DesignerCatalogSyncService(db).reconcile(sync_product_links=True)
+        mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == brand).one()
+        service = AdminEditorService(db)
+        service.set_designer_source_enabled(source_brand=brand, include_in_designers=False)
+        db.add(SourceSetting(source_id=int(source.id), hide_auto_added_products=True))
+        db.flush()
+        ProductVisibilityService(db).refresh_product_ids([int(product.id)])
+
+        ProductWriteService(db).update_product(
+            product_id=int(product.id),
+            payload={"visibility_status": "visible"},
+        )
+        db.flush()
+        db.expire_all()
+        assert mapping.is_enabled is False
+        assert mapping.is_admin_touched is True
+        assert db.query(Product).filter(Product.id == int(product.id)).one().visibility_status == "hidden"
+    finally:
+        db.rollback()
+        db.close()

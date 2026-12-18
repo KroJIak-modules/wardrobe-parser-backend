@@ -24,6 +24,7 @@ from app.repositories.catalog_taxonomy import SHOWCASE_CATEGORY_ORDER
 from app.schemas.taxonomy import TaxonomyWriteState
 from app.services.catalog.designer_catalog_sync_service import DesignerCatalogSyncService
 from app.services.catalog.designer_support import normalize_designer_text, slugify_designer_name
+from app.services.catalog.designer_visibility_service import DesignerVisibilityService
 from app.services.catalog.filter_assignment_service import ProductFilterAssignmentService
 from app.services.catalog.product_query_service import ProductQueryService
 from app.services.catalog.product_visibility_service import ProductVisibilityService
@@ -313,6 +314,10 @@ class AdminEditorService:
                     "id": str(designer.id),
                     "name": self._normalize_text(designer.name),
                     "description": str(designer.description or "").strip(),
+                    # Тумблер дизайнера — это его видимость на сайте: бренды
+                    # дизайнера при этом живут по своим правилам.
+                    "is_enabled": bool(getattr(designer, "is_enabled", True)),
+                    "is_admin_touched": bool(getattr(designer, "is_admin_touched", False)),
                 }
                 for designer in self.db.query(Designer).all()
             ),
@@ -350,7 +355,14 @@ class AdminEditorService:
                     "source_public_product_count": int(public_counts.get(self._normalize_text(name), 0) or 0),
                     "designer_name": next((mapping.designer_name or name for mapping in mappings if mapping.source_name == name), name),
                     "include_in_designers": next((bool(mapping.is_enabled) for mapping in mappings if mapping.source_name == name), False),
-                    "is_admin_touched": False,
+                    "is_admin_touched": next(
+                        (
+                            bool(mapping.is_admin_touched) and not bool(mapping.is_enabled)
+                            for mapping in mappings
+                            if mapping.source_name == name
+                        ),
+                        False,
+                    ),
                 }
                 for name in names
             ],
@@ -358,6 +370,8 @@ class AdminEditorService:
                 "id": str(designer.id),
                 "name": self._normalize_text(designer.name),
                 "description": str(designer.description or ""),
+                "is_enabled": bool(getattr(designer, "is_enabled", True)),
+                "is_admin_touched": bool(getattr(designer, "is_admin_touched", False)),
             }],
         }
 
@@ -424,6 +438,7 @@ class AdminEditorService:
 
         seen_source_names: set[str] = set()
         visibility_source_names: set[str] = set()
+        visibility_service = DesignerVisibilityService(self.db)
         for raw_row in rows:
             if not isinstance(raw_row, dict):
                 continue
@@ -448,12 +463,18 @@ class AdminEditorService:
                 self.db.flush()
                 existing_source_mappings[source_name] = mapping
             next_designer_name = designer_name or source_name
-            if bool(mapping.is_enabled) != include_in_designers:
+            was_enabled = bool(mapping.is_enabled)
+            if was_enabled != include_in_designers:
                 mapping.is_admin_touched = not include_in_designers
-            if bool(mapping.is_enabled) != include_in_designers:
                 visibility_source_names.add(source_name)
             mapping.designer_name = next_designer_name
             mapping.is_enabled = include_in_designers
+            if include_in_designers and not was_enabled:
+                # Явное включение бренда снимает удержания с его товаров.
+                visibility_service.hold_by_brand(
+                    visibility_service.product_ids_for_brand(source_name),
+                    held=False,
+                )
 
         DesignerCatalogSyncService(self.db).reconcile(sync_product_links=True)
         ProductVisibilityService(self.db).refresh_source_brands(visibility_source_names)
@@ -511,7 +532,8 @@ class AdminEditorService:
             mapping.designer_id = None
             mapping.designer = None
             mapping.designer_name = source_name or None
-            mapping.is_admin_touched = False
+            # Ручной запрет бренда принадлежит бренду, а не дизайнеру:
+            # удаление дизайнера не должно молча его снимать.
 
         affected_products = (
             self.db.query(Product.id, ProductListing.source_designer_raw)
@@ -559,15 +581,21 @@ class AdminEditorService:
             source_names,
             public_candidates_only=True,
         )
+        visibility_service = DesignerVisibilityService(self.db)
         for mapping in mappings:
+            # Включение бренда снимает ручной запрет и возвращает автоправило:
+            # без публичных товаров бренд остаётся выключенным, но уже по
+            # автопричине.
             should_enable = bool(include_in_designers) and int(public_counts.get(self._normalize_text(mapping.source_name), 0) or 0) > 0
-            mapping.is_enabled = should_enable
-            mapping.is_admin_touched = not bool(include_in_designers)
+            visibility_service.apply_brand_state(
+                mapping,
+                is_enabled=should_enable,
+                is_admin_touched=not bool(include_in_designers),
+            )
         sync = DesignerCatalogSyncService(self.db)
         enabled_source_names = [mapping.source_name for mapping in mappings if mapping.is_enabled and mapping.source_name]
         if enabled_source_names:
             sync.sync_product_links_for_source_brands(enabled_source_names)
-        ProductVisibilityService(self.db).refresh_source_brands(source_names)
         self.db.flush()
         if isinstance(self._designer_editor_state_cache, dict):
             names_set = set(source_names)
@@ -582,6 +610,68 @@ class AdminEditorService:
             "source_brand": normalized_source_brand,
             "include_in_designers": any(bool(mapping.is_enabled) for mapping in mappings),
         }
+
+    def set_designer_visible(self, *, designer_id: int, is_visible: bool) -> dict:
+        """Включить или выключить дизайнера на сайте.
+
+        Тумблер дизайнера — это видимость дизайнера на сайте, а не общий
+        выключатель его брендов: бренды остаются при своих правилах.
+        Выключенный дизайнер скрывает свои товары — они помечаются как
+        скрытые и ждут либо включения дизайнера, либо личного раскрытия
+        отдельного товара.
+        """
+        designer = self.db.query(Designer).filter(Designer.id == int(designer_id)).one_or_none()
+        if designer is None:
+            raise NotFoundError("Дизайнер не найден")
+
+        visibility_service = DesignerVisibilityService(self.db)
+        visibility_service.apply_designer_state(designer, is_enabled=bool(is_visible))
+        self.db.flush()
+        self._designer_editor_state_cache = None
+        state_cache().invalidate()
+        return self.list_designer_editor_state(reconcile=False)
+
+    def reset_designer_source(self, *, source_brand: str) -> dict:
+        """Снять ручной запрет одного бренда.
+
+        После сброса снова действует автоматическое правило: бренд с
+        публичными товарами включён, бренд без товаров выключен.
+        """
+        normalized_source_brand = self._normalize_text(source_brand)
+        if not normalized_source_brand:
+            raise ValidationError("Не указан бренд-источник")
+
+        mappings = (
+            self.db.query(DesignerSourceName)
+            .filter(func.lower(DesignerSourceName.source_name) == normalized_source_brand.lower())
+            .order_by(DesignerSourceName.id.asc())
+            .all()
+        )
+        if not mappings:
+            raise ValidationError("Бренд-источник не найден")
+
+        source_names = [mapping.source_name for mapping in mappings if mapping.source_name]
+        public_counts = DesignerCatalogSyncService(self.db).source_brand_counts_for_brands(
+            source_names,
+            public_candidates_only=True,
+        )
+        visibility_service = DesignerVisibilityService(self.db)
+        for mapping in mappings:
+            next_enabled = int(public_counts.get(self._normalize_text(mapping.source_name), 0) or 0) > 0
+            visibility_service.apply_brand_state(
+                mapping,
+                is_enabled=next_enabled,
+                is_admin_touched=False,
+            )
+
+        sync = DesignerCatalogSyncService(self.db)
+        enabled_source_names = [mapping.source_name for mapping in mappings if mapping.is_enabled and mapping.source_name]
+        if enabled_source_names:
+            sync.sync_product_links_for_source_brands(enabled_source_names)
+        self.db.flush()
+        self._designer_editor_state_cache = None
+        state_cache().invalidate()
+        return self.list_designer_editor_state(reconcile=False)
 
     def reset_designer_manual_state(self, *, designer_id: int) -> dict:
         """Снимает ручной запрет у связанных брендов.
@@ -608,17 +698,24 @@ class AdminEditorService:
             public_candidates_only=True,
         )
         affected_source_names = [mapping.source_name for mapping in mappings if mapping.source_name]
+        visibility_service = DesignerVisibilityService(self.db)
         for mapping in mappings:
             next_enabled = int(public_counts.get(normalize_designer_text(mapping.source_name), 0) or 0) > 0
-            if bool(mapping.is_enabled) != next_enabled:
-                mapping.is_enabled = next_enabled
-            mapping.is_admin_touched = False
+            visibility_service.apply_brand_state(
+                mapping,
+                is_enabled=next_enabled,
+                is_admin_touched=False,
+            )
+
+        designer_product_ids = visibility_service.product_ids_for_designer(int(designer.id))
+        if designer_product_ids:
+            visibility_service.hold_by_designer(designer_product_ids, held=False)
+            ProductVisibilityService(self.db).refresh_product_ids(designer_product_ids)
 
         self.db.flush()
         enabled_source_names = [mapping.source_name for mapping in mappings if mapping.source_name and mapping.is_enabled]
         if enabled_source_names:
             count_service.sync_product_links_for_source_brands(enabled_source_names)
-        ProductVisibilityService(self.db).refresh_source_brands(affected_source_names)
         return self.designer_editor_reset_state(designer_id=int(designer.id))
 
     def list_taxonomy_editor_state(self) -> dict:
@@ -828,6 +925,8 @@ class AdminEditorService:
             if str(item.get("name") or "").strip()
             and str(item.get("name")) in enabled_designers
             and int(product_count_by_designer.get(str(item["name"]), 0)) > 0
+            # Скрытый на сайте дизайнер не попадает в каталог и фильтры.
+            and bool(item.get("is_enabled", True))
         ]
         designer_directory.sort(key=lambda item: (str(item["label"]), str(item["id"])))
 
@@ -1049,6 +1148,17 @@ class AdminEditorService:
                 .filter(Product.id.in_(to_show))
                 .update({Product.is_manually_hidden: False}, synchronize_session=False)
             )
+            self.db.flush()
+            visibility_service = DesignerVisibilityService(self.db)
+            for product in (
+                self.db.query(Product)
+                .options(joinedload(Product.primary_listing), joinedload(Product.presentation))
+                .filter(Product.id.in_(to_show))
+                .all()
+            ):
+                # Личное раскрытие товара включает его группу обратно, но
+                # остальные товары группы остаются скрытыми.
+                visibility_service.reveal_product(product)
         if to_hide:
             (
                 self.db.query(Product)
@@ -1058,7 +1168,8 @@ class AdminEditorService:
         self.db.flush()
         # Итоговую видимость считаем по всем причинам: скрытие брендом или
         # источником сохраняется, а ручное скрытие остаётся стойким.
-        ProductVisibilityService(self.db).refresh_product_ids(to_hide + to_show)
+        if to_hide:
+            ProductVisibilityService(self.db).refresh_product_ids(to_hide)
         # Скрытие товаров меняет публичные счётчики брендов.
         self._designer_editor_state_cache = None
         state_cache().invalidate()

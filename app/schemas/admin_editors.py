@@ -87,6 +87,12 @@ class AdminDesignerSourceEnabledPatch(BaseModel):
     include_in_designers: bool
 
 
+class AdminDesignerVisibilityPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_visible: bool
+
+
 class AdminDesignerBrandActionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -99,6 +105,11 @@ class AdminDesignerEditorDesigner(BaseModel):
     id: str = Field(min_length=1)
     name: str = ""
     description: str = ""
+    # Тумблер дизайнера — это видимость дизайнера на сайте. Он не меняет
+    # правила брендов: каждый бренд дизайнера живёт по своему правилу.
+    is_enabled: bool = True
+    # True — администратор менял состояние дизайнера вручную.
+    is_admin_touched: bool = False
     is_new: bool = False
     is_again: bool = False
 

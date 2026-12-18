@@ -5,13 +5,24 @@ from collections.abc import Iterable
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
-from app.models import DesignerSourceName, Product, ProductListing, ProductPresentation, SourceSetting
+from app.models import Designer, DesignerSourceName, Product, ProductListing, ProductPresentation, SourceSetting
 from app.services.catalog.designer_support import normalize_designer_text
 from app.services.catalog.showcase_state_cache import state_cache
 
 
 class ProductVisibilityService:
-    """Materialize public product visibility from independent manual and catalog causes."""
+    """Materialize public product visibility from independent causes.
+
+    Причины скрытия товара независимы друг от друга:
+
+    * `is_manually_hidden` — администратор скрыл товар вручную;
+    * бренд выключен (`designer_source_names.is_enabled = false`);
+    * дизайнер скрыт на сайте (`designers.is_enabled = false`);
+    * источник скрывает товары (`hide_auto_added_products`);
+    * `is_held_by_brand` / `is_held_by_designer` — товар остался скрытым,
+      хотя группа уже включена (группу включили неявно, через раскрытие
+      одного товара).
+    """
 
     def __init__(self, db: Session) -> None:
         self.db = db
@@ -34,6 +45,7 @@ class ProductVisibilityService:
         products = (
             self.db.query(Product)
             .options(joinedload(Product.primary_listing), joinedload(Product.presentation))
+            .populate_existing()
             .filter(Product.id.in_(normalized_ids))
             .filter(Product.lifecycle_status == "active")
             .all()
@@ -51,22 +63,53 @@ class ProductVisibilityService:
         }
         source_brands = {self._effective_source_brand(product) for product in products}
         source_brands.discard("")
-        disabled_source_brands = {
-            normalize_designer_text(source_name)
-            for source_name, in (
-                self.db.query(DesignerSourceName.source_name)
-                .filter(func.lower(DesignerSourceName.source_name).in_({name.lower() for name in source_brands}))
-                .filter(DesignerSourceName.is_enabled.is_(False))
-                .all()
+        brand_rows = (
+            self.db.query(
+                DesignerSourceName.source_name,
+                DesignerSourceName.is_enabled,
+                DesignerSourceName.designer_id,
             )
+            .filter(func.lower(DesignerSourceName.source_name).in_({name.lower() for name in source_brands}))
+            .all()
+        )
+        brand_state: dict[str, tuple[bool, int | None]] = {
+            normalize_designer_text(source_name).casefold(): (bool(is_enabled), designer_id)
+            for source_name, is_enabled, designer_id in brand_rows
+            if normalize_designer_text(source_name)
         }
+        designer_ids = {int(designer_id) for _, designer_id in brand_state.values() if designer_id is not None}
+        designer_ids.update(int(product.designer_id) for product in products if product.designer_id is not None)
+        hidden_designer_ids: set[int] = set()
+        if designer_ids:
+            hidden_designer_ids = {
+                int(designer_id)
+                for designer_id, in (
+                    self.db.query(Designer.id)
+                    .filter(Designer.id.in_(designer_ids))
+                    .filter(Designer.is_enabled.is_(False))
+                    .all()
+                )
+            }
 
         changed_product_ids: list[int] = []
         for product in products:
             primary_listing = product.primary_listing
             is_hidden_by_source = primary_listing is not None and int(primary_listing.source_id) in hidden_source_ids
-            is_hidden_by_brand = self._effective_source_brand(product) in disabled_source_brands
-            expected_status = "hidden" if bool(product.is_manually_hidden) or is_hidden_by_source or is_hidden_by_brand else "visible"
+            brand_name = self._effective_source_brand(product).casefold()
+            brand_enabled, brand_designer_id = brand_state.get(brand_name, (True, None))
+            effective_designer_id = int(product.designer_id) if product.designer_id is not None else brand_designer_id
+            is_hidden_by_designer = (
+                effective_designer_id is not None and int(effective_designer_id) in hidden_designer_ids
+            )
+            is_hidden = (
+                bool(product.is_manually_hidden)
+                or is_hidden_by_source
+                or not brand_enabled
+                or is_hidden_by_designer
+                or bool(product.is_held_by_brand)
+                or bool(product.is_held_by_designer)
+            )
+            expected_status = "hidden" if is_hidden else "visible"
             if product.visibility_status != expected_status:
                 product.visibility_status = expected_status
                 changed_product_ids.append(int(product.id))
@@ -112,5 +155,5 @@ class ProductVisibilityService:
         return self.refresh_product_ids(product_ids)
 
     def refresh_all(self) -> list[int]:
-        product_ids = [int(product_id) for product_id, in self.db.query(Product.id).filter(Product.lifecycle_status == "active").all()]
+        product_ids = [int(product_id) for product_id in self.db.query(Product.id).filter(Product.lifecycle_status == "active").all()]
         return self.refresh_product_ids(product_ids)

@@ -32,6 +32,7 @@ from app.repositories.catalog_taxonomy import CatalogTaxonomyRepository
 from app.services.catalog.dedup_service_v2 import DedupServiceV2
 from app.services.catalog.designer_catalog_sync_service import DesignerCatalogSyncService
 from app.services.catalog.designer_support import normalize_designer_text, slugify_designer_name
+from app.services.catalog.designer_visibility_service import DesignerVisibilityService
 from app.services.catalog.filter_assignment_service import ProductFilterAssignmentService
 from app.services.catalog.product_ingest_service import ProductIngestService
 from app.services.catalog.product_visibility_service import ProductVisibilityService
@@ -1051,7 +1052,13 @@ class ProductWriteService:
             presentation.description_visibility = bool(payload.get("description_visibility"))
 
         if "visibility_status" in payload:
-            product.is_manually_hidden = self._normalize_visibility_status(payload.get("visibility_status")) == "hidden"
+            next_visibility_status = self._normalize_visibility_status(payload.get("visibility_status"))
+            was_hidden = str(product.visibility_status or "").strip().lower() == "hidden"
+            product.is_manually_hidden = next_visibility_status == "hidden"
+            if next_visibility_status == "visible" and was_hidden:
+                # Личное раскрытие товара: бренд или дизайнер включается
+                # обратно, но остальные товары группы остаются скрытыми.
+                DesignerVisibilityService(self.db).reveal_product(product)
 
         if "availability_mode" in payload:
             next_availability_mode = self._normalize_availability_mode(payload.get("availability_mode"))

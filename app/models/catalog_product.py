@@ -50,6 +50,10 @@ class Product(Base):
     )
     visibility_status = Column(String(16), nullable=False, default="visible", server_default="visible")
     is_manually_hidden = Column(Boolean, nullable=False, default=False, server_default="false")
+    # Товар остаётся скрытым, хотя группа уже включена: бренд или дизайнер
+    # включается неявно, через раскрытие одного товара.
+    is_held_by_brand = Column(Boolean, nullable=False, default=False, server_default="false")
+    is_held_by_designer = Column(Boolean, nullable=False, default=False, server_default="false")
     site_sort_price_rub = Column(Numeric(12, 2), nullable=True, index=True)
     site_sort_price_has_range = Column(Boolean, nullable=True)
     site_sort_price_synced_at = Column(DateTime(timezone=True), nullable=True)

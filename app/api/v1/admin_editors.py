@@ -8,6 +8,7 @@ from app.schemas.admin_editors import (
     AdminDesignerEditorPayload,
     AdminDesignerBrandActionRequest,
     AdminDesignerSourceEnabledPatch,
+    AdminDesignerVisibilityPatch,
     AdminFilterAssignmentRebuildStartResponse,
     AdminFilterAssignmentRebuildStatus,
     AdminTaxonomyEditorPayload,
@@ -119,6 +120,38 @@ def reset_admin_designer_manual_state(
     db: Session = Depends(get_db),
 ) -> dict:
     result = AdminEditorService(db).reset_designer_manual_state(designer_id=designer_id)
+    db.commit()
+    return AdminDesignerViewService(db, admin.user_id).apply_new_flags_to_editor_payload(result)
+
+
+@router.patch(
+    "/admin/designers/editor/designers/{designer_id}/visible",
+    response_model=AdminDesignerEditorPayload,
+)
+def set_admin_designer_visible(
+    designer_id: int,
+    payload: AdminDesignerVisibilityPatch,
+    admin: AdminAuthContext = Depends(require_permission("control.designers.edit")),
+    db: Session = Depends(get_db),
+) -> dict:
+    result = AdminEditorService(db).set_designer_visible(
+        designer_id=designer_id,
+        is_visible=bool(payload.is_visible),
+    )
+    db.commit()
+    return AdminDesignerViewService(db, admin.user_id).apply_new_flags_to_editor_payload(result)
+
+
+@router.post(
+    "/admin/designers/editor/sources/reset",
+    response_model=AdminDesignerEditorPayload,
+)
+def reset_admin_designer_source(
+    payload: AdminDesignerBrandActionRequest,
+    admin: AdminAuthContext = Depends(require_permission("control.designers.edit")),
+    db: Session = Depends(get_db),
+) -> dict:
+    result = AdminEditorService(db).reset_designer_source(source_brand=payload.source_brand)
     db.commit()
     return AdminDesignerViewService(db, admin.user_id).apply_new_flags_to_editor_payload(result)
 
