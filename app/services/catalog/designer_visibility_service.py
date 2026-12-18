@@ -32,22 +32,27 @@ class DesignerVisibilityService:
 
     # --- товары группы ----------------------------------------------------
 
-    def product_ids_for_brands(self, source_brands: Iterable[str]) -> list[int]:
-        normalized = {normalize_designer_text(name) for name in source_brands}
+    def _product_brand_rows(self, source_brands: Iterable[str]) -> list[tuple[int, str]]:
+        normalized = {normalize_designer_text(name).casefold() for name in source_brands}
         normalized.discard("")
         if not normalized:
             return []
         source_brand = func.coalesce(ProductPresentation.brand_override_name, ProductListing.source_designer_raw)
+        rows = (
+            self.db.query(Product.id, source_brand)
+            .join(ProductListing, ProductListing.id == Product.primary_listing_id)
+            .outerjoin(ProductPresentation, ProductPresentation.product_id == Product.id)
+            .filter(func.lower(source_brand).in_(normalized))
+            .all()
+        )
         return [
-            int(product_id)
-            for product_id, in (
-                self.db.query(Product.id)
-                .join(ProductListing, ProductListing.id == Product.primary_listing_id)
-                .outerjoin(ProductPresentation, ProductPresentation.product_id == Product.id)
-                .filter(func.lower(source_brand).in_({name.lower() for name in normalized}))
-                .all()
-            )
+            (int(product_id), normalize_designer_text(brand).casefold())
+            for product_id, brand in rows
+            if normalize_designer_text(brand)
         ]
+
+    def product_ids_for_brands(self, source_brands: Iterable[str]) -> list[int]:
+        return [product_id for product_id, _ in self._product_brand_rows(source_brands)]
 
     def product_ids_for_brand(self, source_brand: str) -> list[int]:
         return self.product_ids_for_brands([source_brand])
@@ -117,6 +122,51 @@ class DesignerVisibilityService:
             or getattr(listing, "source_designer_raw", None)
         )
 
+    def apply_brand_states(
+        self,
+        states: Iterable[tuple[DesignerSourceName, bool, bool]],
+        *,
+        extra_product_ids: Iterable[int] = (),
+    ) -> list[int]:
+        """Apply several brand states and recalculate their products in one pass.
+
+        Explicitly enabled brands release brand holds. Manual product hiding
+        stays intact because it lives in a separate flag.
+        """
+        items = [
+            (mapping, bool(is_enabled), bool(is_admin_touched))
+            for mapping, is_enabled, is_admin_touched in states
+        ]
+        if not items:
+            return []
+
+        all_brand_names: set[str] = set()
+        enabled_brand_names: set[str] = set()
+        for mapping, is_enabled, is_admin_touched in items:
+            mapping.is_enabled = is_enabled
+            mapping.is_admin_touched = is_admin_touched
+            brand_name = normalize_designer_text(mapping.source_name).casefold()
+            if not brand_name:
+                continue
+            all_brand_names.add(brand_name)
+            if is_enabled:
+                enabled_brand_names.add(brand_name)
+
+        brand_rows = self._product_brand_rows(all_brand_names)
+        product_ids = {product_id for product_id, _ in brand_rows}
+        enabled_product_ids = [
+            product_id
+            for product_id, brand_name in brand_rows
+            if brand_name in enabled_brand_names
+        ]
+        if enabled_product_ids:
+            self.hold_by_brand(enabled_product_ids, held=False)
+        extra_ids = [int(product_id) for product_id in extra_product_ids if int(product_id) > 0]
+        product_ids.update(extra_ids)
+        if product_ids:
+            self.visibility.refresh_product_ids(sorted(product_ids))
+        return sorted(product_ids)
+
     def apply_brand_state(
         self,
         mapping: DesignerSourceName,
@@ -130,13 +180,7 @@ class DesignerVisibilityService:
         возврата бренда в подборку его товары снова видны. Ручное скрытие
         отдельного товара при этом сохраняется — оно живёт отдельным флагом.
         """
-        mapping.is_enabled = bool(is_enabled)
-        mapping.is_admin_touched = bool(is_admin_touched)
-        product_ids = self.product_ids_for_brand(str(mapping.source_name or ""))
-        if mapping.is_enabled:
-            self.hold_by_brand(product_ids, held=False)
-        self.visibility.refresh_product_ids(product_ids)
-        return product_ids
+        return self.apply_brand_states([(mapping, is_enabled, is_admin_touched)])
 
     def apply_designer_state(self, designer: Designer, *, is_enabled: bool) -> list[int]:
         """Применить видимость дизайнера на сайте и пересчитать его товары.

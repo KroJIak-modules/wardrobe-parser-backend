@@ -92,6 +92,40 @@ class DesignerCatalogSyncService:
             counts[name] = (public_count, total_count, max(0, total_count - public_count))
         return {brand: counts.get(brand, (0, 0, 0)) for brand in normalized}
 
+    def source_brand_reset_counts_for_brands(
+        self,
+        source_brands: list[str],
+    ) -> dict[str, tuple[int, int, int]]:
+        """Counts for targeted reset: total, public, and auto-rule candidates."""
+        normalized = {normalize_designer_text(value) for value in source_brands}
+        normalized.discard("")
+        if not normalized:
+            return {}
+        self.db.flush()
+        source_brand, query = self._source_brand_count_query()
+        query = query.filter(func.lower(source_brand).in_({value.lower() for value in normalized}))
+        rows = (
+            query.with_entities(
+                source_brand.label("source_brand"),
+                func.count(Product.id).label("total_count"),
+                func.count(Product.id).filter(public_product_condition()).label("public_count"),
+                func.count(Product.id).filter(public_product_candidate_condition()).label("public_candidate_count"),
+            )
+            .group_by(source_brand)
+            .all()
+        )
+        by_casefold: dict[str, tuple[int, int, int]] = {}
+        for row in rows:
+            name = normalize_designer_text(row.source_brand)
+            if not name:
+                continue
+            by_casefold[name.casefold()] = (
+                int(row.total_count or 0),
+                int(row.public_count or 0),
+                int(row.public_candidate_count or 0),
+            )
+        return {brand: by_casefold.get(brand.casefold(), (0, 0, 0)) for brand in normalized}
+
     def source_brand_product_counts(self) -> dict[str, tuple[int, int, int]]:
         """Return public, total, and non-public active primary-product counts by source brand."""
         self.db.flush()

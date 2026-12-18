@@ -1057,8 +1057,11 @@ def test_reset_single_source_brand_keeps_other_manual_bans() -> None:
         service.set_designer_source_enabled(source_brand=first_brand, include_in_designers=False)
         service.set_designer_source_enabled(source_brand=second_brand, include_in_designers=False)
 
-        service.reset_designer_source(source_brand=first_brand)
+        result = service.reset_designer_source(source_brand=first_brand)
         db.flush()
+        assert [row["source_brand"] for row in result["rows"]] == [first_brand]
+        assert result["rows"][0]["include_in_designers"] is True
+        assert result["rows"][0]["is_admin_touched"] is False
         first_mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == first_brand).one()
         second_mapping = db.query(DesignerSourceName).filter(DesignerSourceName.source_name == second_brand).one()
         assert first_mapping.is_enabled is True

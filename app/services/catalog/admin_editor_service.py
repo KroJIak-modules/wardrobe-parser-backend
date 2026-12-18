@@ -325,6 +325,38 @@ class AdminEditorService:
         )
         return {"rows": result_rows, "designers": designers}
 
+    def _brand_reset_rows(
+        self,
+        *,
+        mappings: list[DesignerSourceName],
+        names: list[str],
+    ) -> list[dict]:
+        counts = DesignerCatalogSyncService(self.db).source_brand_reset_counts_for_brands(names)
+        mapping_by_name: dict[str, DesignerSourceName] = {}
+        for mapping in mappings:
+            if mapping.source_name and mapping.source_name not in mapping_by_name:
+                mapping_by_name[mapping.source_name] = mapping
+        rows: list[dict] = []
+        for name in names:
+            mapping = mapping_by_name.get(name)
+            total_count, public_count, _ = counts.get(self._normalize_text(name), (0, 0, 0))
+            rows.append(
+                {
+                    "source_brand": name,
+                    "source_product_count": total_count,
+                    "source_non_public_product_count": max(0, total_count - public_count),
+                    "source_public_product_count": public_count,
+                    "designer_name": (mapping.designer_name or name) if mapping is not None else name,
+                    "include_in_designers": bool(mapping.is_enabled) if mapping is not None else False,
+                    "is_admin_touched": bool(
+                        mapping is not None
+                        and mapping.is_admin_touched
+                        and not mapping.is_enabled
+                    ),
+                }
+            )
+        return rows
+
     def designer_editor_reset_state(self, *, designer_id: int) -> dict:
         """Return editor payload for one designer without recounting all brands."""
         designer = self.db.query(Designer).filter(Designer.id == int(designer_id)).one_or_none()
@@ -336,36 +368,17 @@ class AdminEditorService:
             .filter(DesignerSourceName.designer_id == int(designer.id))
             .all()
         )
-        names = [mapping.source_name for mapping in mappings if mapping.source_name]
-        count_service = DesignerCatalogSyncService(self.db)
-        raw_counts = count_service.source_brand_counts_for_brands(
-            names,
-            public_candidates_only=False,
-        )
-        public_counts = count_service.source_brand_counts_for_brands(
-            names,
-            public_candidates_only=True,
-        )
+        return self._designer_reset_payload(designer=designer, mappings=mappings)
+
+    def _designer_reset_payload(
+        self,
+        *,
+        designer: Designer,
+        mappings: list[DesignerSourceName],
+    ) -> dict:
+        names = list(dict.fromkeys(mapping.source_name for mapping in mappings if mapping.source_name))
         return {
-            "rows": [
-                {
-                    "source_brand": name,
-                    "source_product_count": raw_counts.get(self._normalize_text(name), (0, 0, 0))[1],  # type: ignore[index]
-                    "source_non_public_product_count": raw_counts.get(self._normalize_text(name), (0, 0, 0))[2],  # type: ignore[index]
-                    "source_public_product_count": int(public_counts.get(self._normalize_text(name), 0) or 0),
-                    "designer_name": next((mapping.designer_name or name for mapping in mappings if mapping.source_name == name), name),
-                    "include_in_designers": next((bool(mapping.is_enabled) for mapping in mappings if mapping.source_name == name), False),
-                    "is_admin_touched": next(
-                        (
-                            bool(mapping.is_admin_touched) and not bool(mapping.is_enabled)
-                            for mapping in mappings
-                            if mapping.source_name == name
-                        ),
-                        False,
-                    ),
-                }
-                for name in names
-            ],
+            "rows": self._brand_reset_rows(mappings=mappings, names=names),
             "designers": [{
                 "id": str(designer.id),
                 "name": self._normalize_text(designer.name),
@@ -650,28 +663,29 @@ class AdminEditorService:
         if not mappings:
             raise ValidationError("Бренд-источник не найден")
 
-        source_names = [mapping.source_name for mapping in mappings if mapping.source_name]
-        public_counts = DesignerCatalogSyncService(self.db).source_brand_counts_for_brands(
-            source_names,
-            public_candidates_only=True,
-        )
-        visibility_service = DesignerVisibilityService(self.db)
-        for mapping in mappings:
-            next_enabled = int(public_counts.get(self._normalize_text(mapping.source_name), 0) or 0) > 0
-            visibility_service.apply_brand_state(
-                mapping,
-                is_enabled=next_enabled,
-                is_admin_touched=False,
-            )
-
+        source_names = list(dict.fromkeys(mapping.source_name for mapping in mappings if mapping.source_name))
         sync = DesignerCatalogSyncService(self.db)
-        enabled_source_names = [mapping.source_name for mapping in mappings if mapping.is_enabled and mapping.source_name]
-        if enabled_source_names:
-            sync.sync_product_links_for_source_brands(enabled_source_names)
+        counts = sync.source_brand_reset_counts_for_brands(source_names)
+        states: list[tuple[DesignerSourceName, bool, bool]] = []
+        newly_enabled: list[str] = []
+        for mapping in mappings:
+            _, _, public_candidate_count = counts.get(self._normalize_text(mapping.source_name), (0, 0, 0))
+            next_enabled = public_candidate_count > 0
+            was_enabled = bool(mapping.is_enabled)
+            states.append((mapping, next_enabled, False))
+            if next_enabled and not was_enabled and mapping.source_name:
+                newly_enabled.append(mapping.source_name)
+
+        DesignerVisibilityService(self.db).apply_brand_states(states)
+        if newly_enabled:
+            sync.sync_product_links_for_source_brands(newly_enabled)
         self.db.flush()
         self._designer_editor_state_cache = None
         state_cache().invalidate()
-        return self.list_designer_editor_state(reconcile=False)
+        return {
+            "rows": self._brand_reset_rows(mappings=mappings, names=source_names),
+            "designers": [],
+        }
 
     def reset_designer_manual_state(self, *, designer_id: int) -> dict:
         """Снимает ручной запрет у связанных брендов.
@@ -692,31 +706,37 @@ class AdminEditorService:
         if not mappings:
             raise ValidationError("У дизайнера нет связанных брендов")
 
+        source_names = list(dict.fromkeys(mapping.source_name for mapping in mappings if mapping.source_name))
         count_service = DesignerCatalogSyncService(self.db)
-        public_counts = count_service.source_brand_counts_for_brands(
-            [mapping.source_name for mapping in mappings if mapping.source_name],
-            public_candidates_only=True,
-        )
-        affected_source_names = [mapping.source_name for mapping in mappings if mapping.source_name]
-        visibility_service = DesignerVisibilityService(self.db)
+        counts = count_service.source_brand_reset_counts_for_brands(source_names)
+        states: list[tuple[DesignerSourceName, bool, bool]] = []
+        newly_enabled: list[str] = []
         for mapping in mappings:
-            next_enabled = int(public_counts.get(normalize_designer_text(mapping.source_name), 0) or 0) > 0
-            visibility_service.apply_brand_state(
-                mapping,
-                is_enabled=next_enabled,
-                is_admin_touched=False,
-            )
+            _, _, public_candidate_count = counts.get(normalize_designer_text(mapping.source_name), (0, 0, 0))
+            next_enabled = public_candidate_count > 0
+            was_enabled = bool(mapping.is_enabled)
+            states.append((mapping, next_enabled, False))
+            if next_enabled and not was_enabled and mapping.source_name:
+                newly_enabled.append(mapping.source_name)
 
-        designer_product_ids = visibility_service.product_ids_for_designer(int(designer.id))
+        visibility_service = DesignerVisibilityService(self.db)
+        designer_product_ids = [
+            int(product_id)
+            for product_id, in (
+                self.db.query(Product.id)
+                .filter(Product.designer_id == int(designer.id))
+                .all()
+            )
+        ]
         if designer_product_ids:
             visibility_service.hold_by_designer(designer_product_ids, held=False)
-            ProductVisibilityService(self.db).refresh_product_ids(designer_product_ids)
-
+        visibility_service.apply_brand_states(states, extra_product_ids=designer_product_ids)
+        if newly_enabled:
+            count_service.sync_product_links_for_source_brands(newly_enabled)
         self.db.flush()
-        enabled_source_names = [mapping.source_name for mapping in mappings if mapping.source_name and mapping.is_enabled]
-        if enabled_source_names:
-            count_service.sync_product_links_for_source_brands(enabled_source_names)
-        return self.designer_editor_reset_state(designer_id=int(designer.id))
+        self._designer_editor_state_cache = None
+        state_cache().invalidate()
+        return self._designer_reset_payload(designer=designer, mappings=mappings)
 
     def list_taxonomy_editor_state(self) -> dict:
         cached = state_cache().get(TAXONOMY_STATE_CACHE_KEY)
