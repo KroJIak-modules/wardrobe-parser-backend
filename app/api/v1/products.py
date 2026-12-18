@@ -171,6 +171,13 @@ def _cancel_probe_job(job_id: str) -> None:
         return
 
 
+def _ack_probe_job(job_id: str) -> None:
+    try:
+        requests.post(_service_url(f"/probe/jobs/{job_id}/ack"), timeout=(5, 10))
+    except requests.RequestException:
+        return
+
+
 def _extract_probe_item(events: list[dict]) -> dict | None:
     for event in events:
         if str(event.get("type") or "").strip() != "product_batch":
@@ -335,6 +342,7 @@ def _probe_service_product(url: str) -> dict:
             raise ValidationError("Сервис синхронизации временно недоступен. Попробуй повторить проверку позже.") from exc
         except requests.RequestException as exc:
             raise ValidationError(humanize_probe_failure(str(exc), exc.__class__.__name__)) from exc
+        _ack_probe_job(job_id)
         item = _extract_probe_item(events)
         if item is not None:
             return item

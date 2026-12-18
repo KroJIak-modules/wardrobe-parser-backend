@@ -187,3 +187,76 @@ def test_render_variant_serves_cache_without_decoding_source(monkeypatch) -> Non
     finally:
         db.rollback()
         db.close()
+
+
+def test_render_variant_skips_exif_copy_for_unrotated_image(monkeypatch) -> None:
+    from PIL import ImageOps
+
+    db = SessionLocal()
+    try:
+        service = MediaAssetService(db)
+        asset = _create_asset(service, name="resize-no-exif.png", content=_make_png_bytes())
+        try:
+            def _fail(*args, **kwargs):
+                raise AssertionError("EXIF-транспонирование не нужно для обычной картинки")
+
+            monkeypatch.setattr(ImageOps, "exif_transpose", _fail)
+            variant = service.render_variant_file(asset, width=300, quality=80, fmt="webp")
+            assert variant is not None
+            assert variant[0].is_file()
+        finally:
+            monkeypatch.undo()
+            service.resolve_file_path(asset).unlink(missing_ok=True)
+            db.delete(asset)
+            db.commit()
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_render_variant_serializes_concurrent_decodes(monkeypatch) -> None:
+    import threading
+    import time
+
+    db = SessionLocal()
+    try:
+        service = MediaAssetService(db)
+        asset = _create_asset(service, name="resize-concurrent.png", content=_make_png_bytes())
+        try:
+            original_encode = MediaAssetService._encode_variant
+            encode_calls = 0
+            counter_lock = threading.Lock()
+
+            def _counting_encode(image, *, fmt, quality):
+                nonlocal encode_calls
+                with counter_lock:
+                    encode_calls += 1
+                time.sleep(0.05)
+                return original_encode(image, fmt=fmt, quality=quality)
+
+            monkeypatch.setattr(MediaAssetService, "_encode_variant", staticmethod(_counting_encode))
+            barrier = threading.Barrier(2)
+            results: list[tuple | None] = []
+
+            def _worker() -> None:
+                barrier.wait()
+                results.append(service.render_variant_file(asset, width=300, quality=80, fmt="webp"))
+
+            threads = [threading.Thread(target=_worker) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            assert len(results) == 2
+            assert results[0] is not None and results[1] is not None
+            assert results[0][0] == results[1][0]
+            assert encode_calls == 1
+        finally:
+            monkeypatch.undo()
+            service.resolve_file_path(asset).unlink(missing_ok=True)
+            db.delete(asset)
+            db.commit()
+    finally:
+        db.rollback()
+        db.close()

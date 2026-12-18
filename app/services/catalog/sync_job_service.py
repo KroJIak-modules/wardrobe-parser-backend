@@ -642,6 +642,20 @@ class SyncJobService:
         )
 
     @classmethod
+    def _ack_service_job(cls, path: str, *, cursor: int | None = None) -> None:
+        """Освободить уже полученные события в сервисе синхронизации.
+
+        Сервис хранит события задания в памяти. Backend забирает их
+        страницами и подтверждает курсор, чтобы десятки мегабайт
+        product_batch не оставались в RAM до конца задания.
+        """
+        params = {"cursor": int(cursor)} if cursor is not None else None
+        try:
+            requests.post(cls._service_url(path), params=params, timeout=(5, 10))
+        except requests.RequestException:
+            return
+
+    @classmethod
     def _poll_service_job(cls, backend_job_id: int, service_job_id: str) -> None:
         db = SessionLocal()
         cursor = 0
@@ -723,6 +737,8 @@ class SyncJobService:
                     db.commit()
 
                 cursor = next_cursor
+                if items:
+                    cls._ack_service_job(f"/jobs/{service_job_id}/ack", cursor=cursor)
                 service_status = str(status_payload.get("status") or "").strip().lower()
                 if service_status in {"completed", "failed", "canceled"}:
                     final_status = cls._normalize_job_status(service_status)
@@ -731,6 +747,8 @@ class SyncJobService:
                         error_message = "Синхронизация завершилась с ошибкой. Проверь проблемы по источникам ниже."
                     break
                 time.sleep(2.0)
+
+            cls._ack_service_job(f"/jobs/{service_job_id}/ack")
 
             job = sync_repo.get_job(backend_job_id)
             if job is not None:

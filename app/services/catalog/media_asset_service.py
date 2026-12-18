@@ -12,6 +12,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+from threading import Lock
 
 from fastapi import UploadFile
 from PIL import Image, ImageOps
@@ -23,6 +24,11 @@ from app.models import ImageAsset
 
 
 LOGGER = logging.getLogger(__name__)
+
+# Большие PNG витрины (6464x4312) при декодировании занимают сотни мегабайт.
+# Несколько параллельных запросов разных размеров легко складываются в OOM
+# контейнера, поэтому тяжёлое декодирование и ресайз выполняем по одному.
+_VARIANT_RENDER_LOCK = Lock()
 
 
 @dataclass(frozen=True)
@@ -389,20 +395,50 @@ class MediaAssetService:
         return buffer.getvalue()
 
     @staticmethod
-    def _oriented_size(opened: Image.Image) -> tuple[int, int]:
+    def _exif_orientation(opened: Image.Image) -> int:
+        try:
+            return int(opened.getexif().get(0x0112, 1) or 1)
+        except Exception:  # pragma: no cover - битый EXIF
+            return 1
+
+    @classmethod
+    def _oriented_size(cls, opened: Image.Image) -> tuple[int, int]:
         """Размер исходника с учётом EXIF-поворота.
 
         Достаточно заголовка файла, поэтому ради вычисления ключа кэша
         картинку декодировать не нужно.
         """
         width, height = opened.size
-        try:
-            orientation = int(opened.getexif().get(0x0112, 1) or 1)
-        except Exception:  # pragma: no cover - битый EXIF
-            orientation = 1
+        orientation = cls._exif_orientation(opened)
         if orientation in {5, 6, 7, 8}:
             return height, width
         return width, height
+
+    def _variant_parameters(
+        self,
+        *,
+        asset: ImageAsset,
+        source_path: Path,
+        opened: Image.Image,
+        width: int | None,
+        quality: int | None,
+        fmt: str | None,
+    ) -> tuple[int | None, int, str, Path]:
+        source_width, _source_height = self._oriented_size(opened)
+        target_width = self._normalize_variant_width(width)
+        normalized_quality = self._normalize_variant_quality(quality)
+        normalized_format = self._normalize_variant_format(fmt, has_alpha=False)
+        if target_width and target_width > source_width:
+            # Увеличивать нельзя: это потеря качества, а не экономия.
+            target_width = source_width
+        cache_path = self._variant_cache_path(
+            asset=asset,
+            source_path=source_path,
+            width=target_width,
+            quality=normalized_quality,
+            fmt=normalized_format,
+        )
+        return target_width, normalized_quality, normalized_format, cache_path
 
     def render_variant_file(
         self,
@@ -426,54 +462,93 @@ class MediaAssetService:
             return None
 
         try:
-            with Image.open(source_path) as opened:
-                if getattr(opened, "is_animated", False):
+            # Быстрый путь: заголовок файла читается без декодирования пикселей.
+            with Image.open(source_path) as probe:
+                if getattr(probe, "is_animated", False):
                     return None
-                source_width, source_height = self._oriented_size(opened)
-                target_width = self._normalize_variant_width(width)
-                normalized_quality = self._normalize_variant_quality(quality)
-                normalized_format = self._normalize_variant_format(fmt, has_alpha=False)
-                if target_width and target_width > source_width:
-                    # Увеличивать нельзя: это потеря качества, а не экономия.
-                    target_width = source_width
-
-                cache_path = self._variant_cache_path(
+                target_width, normalized_quality, normalized_format, cache_path = self._variant_parameters(
                     asset=asset,
                     source_path=source_path,
-                    width=target_width,
-                    quality=normalized_quality,
-                    fmt=normalized_format,
+                    opened=probe,
+                    width=width,
+                    quality=quality,
+                    fmt=fmt,
                 )
                 if cache_path.is_file() and cache_path.stat().st_size > 0:
                     # Копия уже готова: декодировать и уменьшать оригинал
                     # не нужно, иначе результат всё равно будет выброшен.
                     return cache_path, self._variant_mime_type(normalized_format)
-
-                opened.load()
-                image = ImageOps.exif_transpose(opened)
-                if image is None:
-                    return None
-                has_alpha = image.mode in {"RGBA", "LA", "P"} and (
-                    image.mode == "P" or image.getchannel("A").getextrema()[0] < 255
-                )
-                normalized_format = self._normalize_variant_format(fmt, has_alpha=has_alpha)
-
-                if target_width and target_width < source_width:
-                    # thumbnail с reducing_gap уменьшает изображение быстрым
-                    # JPEG-ресайзом, а не перебором всех пикселей LANCZOS.
-                    target_height = max(1, round(source_height * target_width / source_width))
-                    image.thumbnail((target_width, target_height), Image.LANCZOS, reducing_gap=2.0)
-
-                content = self._encode_variant(image, fmt=normalized_format, quality=normalized_quality)
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                temp_path = cache_path.with_suffix(f"{cache_path.suffix}.tmp")
-                temp_path.write_bytes(content)
-                temp_path.replace(cache_path)
-                self._cleanup_stale_variants(asset=asset, keep_path=cache_path)
-                return cache_path, self._variant_mime_type(normalized_format)
         except (OSError, ValueError):
             LOGGER.exception("Failed to render media variant for asset %s", asset.id)
             return None
+
+        with _VARIANT_RENDER_LOCK:
+            try:
+                with Image.open(source_path) as opened:
+                    if getattr(opened, "is_animated", False):
+                        return None
+                    source_width, source_height = self._oriented_size(opened)
+                    target_width, normalized_quality, normalized_format, cache_path = self._variant_parameters(
+                        asset=asset,
+                        source_path=source_path,
+                        opened=opened,
+                        width=width,
+                        quality=quality,
+                        fmt=fmt,
+                    )
+                    if cache_path.is_file() and cache_path.stat().st_size > 0:
+                        # Пока ждали блокировку, другой запрос уже собрал копию.
+                        return cache_path, self._variant_mime_type(normalized_format)
+
+                    orientation = self._exif_orientation(opened)
+                    if (
+                        orientation == 1
+                        and opened.format == "JPEG"
+                        and opened.mode in {"RGB", "L"}
+                        and target_width
+                        and target_width < source_width
+                    ):
+                        # JPEG умеет декодироваться сразу в уменьшенном размере,
+                        # не поднимая в памяти полноразмерные пиксели.
+                        target_height = max(1, round(source_height * target_width / source_width))
+                        opened.draft(opened.mode, (target_width, target_height))
+
+                    opened.load()
+                    if orientation in {2, 3, 4, 5, 6, 7, 8}:
+                        try:
+                            ImageOps.exif_transpose(opened, in_place=True)
+                            image = opened
+                        except TypeError:  # pragma: no cover - старый Pillow
+                            transposed = ImageOps.exif_transpose(opened)
+                            if transposed is None:
+                                return None
+                            image = transposed
+                    else:
+                        # Без поворота exif_transpose копирует все пиксели.
+                        image = opened
+
+                    has_alpha = image.mode in {"RGBA", "LA", "P"} and (
+                        image.mode == "P" or image.getchannel("A").getextrema()[0] < 255
+                    )
+                    normalized_format = self._normalize_variant_format(fmt, has_alpha=has_alpha)
+
+                    current_width, current_height = image.size
+                    if target_width and target_width < current_width:
+                        # thumbnail с reducing_gap уменьшает изображение быстрым
+                        # JPEG-ресайзом, а не перебором всех пикселей LANCZOS.
+                        target_height = max(1, round(current_height * target_width / current_width))
+                        image.thumbnail((target_width, target_height), Image.LANCZOS, reducing_gap=2.0)
+
+                    content = self._encode_variant(image, fmt=normalized_format, quality=normalized_quality)
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    temp_path = cache_path.with_suffix(f"{cache_path.suffix}.tmp")
+                    temp_path.write_bytes(content)
+                    temp_path.replace(cache_path)
+                    self._cleanup_stale_variants(asset=asset, keep_path=cache_path)
+                    return cache_path, self._variant_mime_type(normalized_format)
+            except (OSError, ValueError):
+                LOGGER.exception("Failed to render media variant for asset %s", asset.id)
+                return None
 
     def _cleanup_stale_variants(self, *, asset: ImageAsset, keep_path: Path) -> None:
         """Удаляет варианты ассета, устаревшие после перезаливки файла.
