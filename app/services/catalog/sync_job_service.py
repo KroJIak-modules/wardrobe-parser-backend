@@ -74,7 +74,9 @@ class SyncJobService:
             entity.auto_sync_last_finished_at = finished_at
             message = str(error_message or getattr(job, "error_message", None) or "").strip()
             entity.auto_sync_last_error = message[:1024] or None
-            retry_at = finished_at + timedelta(minutes=30)
+            # Auto-sync is never more frequent than once per hour. A retry is
+            # allowed only earlier than the next regular run, never later.
+            retry_at = finished_at + timedelta(minutes=60)
             current_next = cls._as_utc(getattr(entity, "auto_sync_next_run_at", None))
             if current_next is None or retry_at < current_next:
                 entity.auto_sync_next_run_at = retry_at

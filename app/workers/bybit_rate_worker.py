@@ -78,6 +78,14 @@ def _run_auto_sync_once() -> tuple[bool, int]:
             db.commit()
             return True, max(1, int((next_run_at - now_utc).total_seconds()))
 
+        last_started_at = _to_utc(getattr(entity, "auto_sync_last_started_at", None))
+        if last_started_at is not None:
+            earliest_allowed = last_started_at + timedelta(minutes=60)
+            if next_run_at < earliest_allowed:
+                next_run_at = earliest_allowed
+                entity.auto_sync_next_run_at = earliest_allowed
+                db.commit()
+
         wait_sec = int((next_run_at - now_utc).total_seconds())
         if wait_sec > 0:
             return True, max(1, wait_sec)
@@ -121,6 +129,7 @@ def _run_auto_sync_once() -> tuple[bool, int]:
                 db.commit()
                 logger.info("Auto-sync skipped: sync already running. retry in 30s")
                 return True, 30
+            entity.auto_sync_last_started_at = previous_state[0]
             entity.auto_sync_last_status = "error"
             entity.auto_sync_last_error = detail[:1024]
             entity.auto_sync_last_finished_at = now_utc
@@ -131,6 +140,7 @@ def _run_auto_sync_once() -> tuple[bool, int]:
         except ValidationError as exc:
             detail = str(exc) or "auto sync failed"
             db.refresh(entity)
+            entity.auto_sync_last_started_at = previous_state[0]
             entity.auto_sync_last_status = "error"
             entity.auto_sync_last_error = detail[:1024]
             entity.auto_sync_last_finished_at = now_utc
@@ -141,6 +151,7 @@ def _run_auto_sync_once() -> tuple[bool, int]:
         except Exception as exc:  # pragma: no cover - runtime guard
             detail = str(exc) or "auto sync failed"
             db.refresh(entity)
+            entity.auto_sync_last_started_at = previous_state[0]
             entity.auto_sync_last_status = "error"
             entity.auto_sync_last_error = detail[:1024]
             entity.auto_sync_last_finished_at = now_utc

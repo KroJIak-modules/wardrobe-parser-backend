@@ -705,7 +705,19 @@ def test_scheduled_job_updates_auto_sync_status_and_retries_after_failure() -> N
         assert entity.auto_sync_last_finished_at is not None
         assert entity.auto_sync_last_error == job.error_message
         assert entity.auto_sync_next_run_at is not None
-        assert entity.auto_sync_next_run_at < now + timedelta(hours=1)
+        assert entity.auto_sync_next_run_at >= now + timedelta(minutes=59)
+        assert entity.auto_sync_next_run_at <= now + timedelta(minutes=61)
+
+        # Retry must never be scheduled later than the next regular run.
+        job.status = "failed"
+        job.finished_at = now
+        job.error_message = "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже."
+        regular_next = now + timedelta(minutes=10)
+        entity.auto_sync_next_run_at = regular_next
+        SyncJobService._sync_auto_sync_status_from_job(db, job, error_message=job.error_message)
+        db.commit()
+        db.refresh(entity)
+        assert entity.auto_sync_next_run_at == regular_next
 
         job.status = "completed"
         job.finished_at = now + timedelta(minutes=1)
