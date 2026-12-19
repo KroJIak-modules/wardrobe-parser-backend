@@ -17,6 +17,7 @@ class AdminEditorRuleSet(BaseModel):
 
     local_category_keywords: list[str] = Field(default_factory=list)
     title_keywords: list[str] = Field(default_factory=list)
+    manual_product_ids: list[int] = Field(default_factory=list)
     manual_products: list[AdminEditorManualProductRef] = Field(default_factory=list)
 
 
@@ -61,6 +62,7 @@ class AdminEditorCustomCatalog(BaseModel):
     label: str = Field(min_length=1)
     description: str = ""
     is_enabled: bool = True
+    manual_product_ids: list[int] = Field(default_factory=list)
     manual_products: list[AdminEditorManualProductRef] = Field(default_factory=list)
 
 

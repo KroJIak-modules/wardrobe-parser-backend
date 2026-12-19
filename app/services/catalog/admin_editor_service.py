@@ -34,6 +34,8 @@ from app.services.catalog.showcase_state_cache import (
 )
 from app.services.catalog.taxonomy_service import TaxonomyService
 
+TAXONOMY_MANUAL_PRODUCTS_PAGE_SIZE = 12
+
 
 class AdminEditorService:
     def __init__(self, db: Session) -> None:
@@ -254,6 +256,53 @@ class AdminEditorService:
         product_ids = self._search_taxonomy_product_ids(query=query, limit=limit)
         payloads_by_product_id = self._admin_product_payload_index(product_ids)
         return self._serialize_manual_products(product_ids, payloads_by_product_id)
+
+    def list_taxonomy_manual_products(
+        self,
+        *,
+        scope: str,
+        node_id: int,
+        offset: int = 0,
+        limit: int = TAXONOMY_MANUAL_PRODUCTS_PAGE_SIZE,
+    ) -> dict:
+        normalized_scope = str(scope or "").strip().lower()
+        normalized_offset = max(0, int(offset or 0))
+        normalized_limit = max(1, min(int(limit or TAXONOMY_MANUAL_PRODUCTS_PAGE_SIZE), 50))
+        if normalized_scope == "filter":
+            row = next(
+                (item for item in self.taxonomy.repo.list_filters() if int(item.id) == int(node_id)),
+                None,
+            )
+            if row is None:
+                raise NotFoundError("Фильтр не найден")
+            product_ids = [
+                int(item.product_id)
+                for item in sorted(row.manual_products, key=lambda value: int(value.product_id))
+            ]
+        elif normalized_scope == "custom_catalog":
+            row = next(
+                (item for item in self.taxonomy.repo.list_custom_catalogs() if int(item.id) == int(node_id)),
+                None,
+            )
+            if row is None:
+                raise NotFoundError("Кастомный каталог не найден")
+            product_ids = [
+                int(item.product_id)
+                for item in sorted(row.products, key=lambda value: int(value.product_id))
+            ]
+        else:
+            raise ValidationError("Неизвестный тип списка товаров")
+
+        page_ids = product_ids[normalized_offset:normalized_offset + normalized_limit]
+        payloads_by_product_id = self._admin_product_payload_index(page_ids)
+        items = self._serialize_manual_products(page_ids, payloads_by_product_id)
+        return {
+            "items": items,
+            "total": len(product_ids),
+            "offset": normalized_offset,
+            "limit": normalized_limit,
+            "has_more": normalized_offset + len(page_ids) < len(product_ids),
+        }
 
     def _serialize_manual_product(self, product_id: int, payloads_by_product_id: dict[int, dict] | None = None) -> dict | None:
         payload = (
@@ -829,14 +878,18 @@ class AdminEditorService:
         }
 
         referenced_product_ids: set[int] = set()
-        for filter_node in filters_state.filters:
-            stack = [filter_node]
-            while stack:
-                node = stack.pop()
-                referenced_product_ids.update(int(product_id) for product_id in node.manual_product_ids)
-                stack.extend(list(node.children or []))
+
+        def collect_first_page_product_ids(product_ids: list[int]) -> None:
+            referenced_product_ids.update(int(product_id) for product_id in product_ids[:TAXONOMY_MANUAL_PRODUCTS_PAGE_SIZE])
+
+        def collect_filter_product_ids(nodes: list[dict]) -> None:
+            for node in nodes:
+                collect_first_page_product_ids([int(product_id) for product_id in node.manual_product_ids])
+                collect_filter_product_ids(list(node.children or []))
+
+        collect_filter_product_ids(list(filters_state.filters))
         for custom_catalog in filters_state.custom_catalogs:
-            referenced_product_ids.update(int(product_id) for product_id in custom_catalog.product_ids)
+            collect_first_page_product_ids([int(product_id) for product_id in custom_catalog.product_ids])
         product_payloads = self._admin_product_payload_index(sorted(referenced_product_ids))
 
         def serialize_filter_nodes(nodes: list[dict]) -> list[dict]:
@@ -844,7 +897,11 @@ class AdminEditorService:
             for node in nodes:
                 slug = str(node.slug or "").strip()
                 entity = filter_by_slug.get(slug)
-                manual_products = self._serialize_manual_products([int(item) for item in node.manual_product_ids], product_payloads)
+                manual_product_ids = [int(item) for item in node.manual_product_ids]
+                manual_products = self._serialize_manual_products(
+                    manual_product_ids[:TAXONOMY_MANUAL_PRODUCTS_PAGE_SIZE],
+                    product_payloads,
+                )
                 serialized.append(
                     {
                         "id": int(entity.id) if entity is not None else 0,
@@ -863,6 +920,7 @@ class AdminEditorService:
                         "rules": {
                             "local_category_keywords": [str(item) for item in node.local_category_keywords],
                             "title_keywords": [str(item) for item in node.title_keywords],
+                            "manual_product_ids": manual_product_ids,
                             "manual_products": manual_products,
                         },
                         "children": serialize_filter_nodes(list(node.children or [])),
@@ -874,6 +932,7 @@ class AdminEditorService:
         custom_catalogs_payload = []
         for item in filters_state.custom_catalogs:
             entity = custom_catalog_by_slug.get(str(item.slug))
+            manual_product_ids = [int(product_id) for product_id in item.product_ids]
             custom_catalogs_payload.append(
                 {
                     "id": int(entity.id) if entity is not None else 0,
@@ -881,7 +940,11 @@ class AdminEditorService:
                     "label": str(item.title),
                     "description": str(item.description or "").strip(),
                     "is_enabled": bool(item.is_enabled),
-                    "manual_products": self._serialize_manual_products([int(product_id) for product_id in item.product_ids], product_payloads),
+                    "manual_product_ids": manual_product_ids,
+                    "manual_products": self._serialize_manual_products(
+                        manual_product_ids[:TAXONOMY_MANUAL_PRODUCTS_PAGE_SIZE],
+                        product_payloads,
+                    ),
                 }
             )
 
@@ -1070,7 +1133,20 @@ class AdminEditorService:
         def build_filter_node(node: dict) -> dict:
             children = node.get("children") if isinstance(node.get("children"), list) else []
             rules = node.get("rules") if isinstance(node.get("rules"), dict) else {}
-            manual_products = rules.get("manual_products") if isinstance(rules.get("manual_products"), list) else []
+            raw_manual_product_ids = rules.get("manual_product_ids")
+            if isinstance(raw_manual_product_ids, list):
+                manual_product_ids = [
+                    int(item)
+                    for item in raw_manual_product_ids
+                    if int(item or 0) > 0
+                ]
+            else:
+                manual_products = rules.get("manual_products") if isinstance(rules.get("manual_products"), list) else []
+                manual_product_ids = [
+                    int(item.get("product_id"))
+                    for item in manual_products
+                    if int(item.get("product_id") or 0) > 0
+                ]
             local_keywords = rules.get("local_category_keywords") if isinstance(rules.get("local_category_keywords"), list) else []
             title_keywords = rules.get("title_keywords") if isinstance(rules.get("title_keywords"), list) else []
             mobile_pair_root_id = int(node.get("mobile_pair_root_id") or 0)
@@ -1101,7 +1177,7 @@ class AdminEditorService:
                 "restrict_by_gender": bool(node.get("restrict_by_gender", True)),
                 "local_category_keywords": [self._normalize_text(item) for item in local_keywords if self._normalize_text(item)],
                 "title_keywords": [self._normalize_text(item) for item in title_keywords if self._normalize_text(item)],
-                "manual_product_ids": [int(item.get("product_id")) for item in manual_products if int(item.get("product_id") or 0) > 0],
+                "manual_product_ids": manual_product_ids,
                 "children": [build_filter_node(child) for child in children if isinstance(child, dict)],
                 "_mobile_pair_root_id": mobile_pair_root_id if mobile_pair_root_id > 0 else None,
             }
@@ -1123,11 +1199,19 @@ class AdminEditorService:
             if not isinstance(catalog, dict):
                 continue
             catalog_id = int(catalog.get("id") or 0)
-            product_ids = [
-                int(item.get("product_id"))
-                for item in (catalog.get("manual_products") if isinstance(catalog.get("manual_products"), list) else [])
-                if int(item.get("product_id") or 0) > 0
-            ]
+            raw_manual_product_ids = catalog.get("manual_product_ids")
+            if isinstance(raw_manual_product_ids, list):
+                product_ids = [
+                    int(item)
+                    for item in raw_manual_product_ids
+                    if int(item or 0) > 0
+                ]
+            else:
+                product_ids = [
+                    int(item.get("product_id"))
+                    for item in (catalog.get("manual_products") if isinstance(catalog.get("manual_products"), list) else [])
+                    if int(item.get("product_id") or 0) > 0
+                ]
             existing = current_catalogs.get(catalog_id)
             ref_slug = (
                 str(existing.slug).strip()

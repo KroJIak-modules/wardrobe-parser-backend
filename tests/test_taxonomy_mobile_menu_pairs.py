@@ -14,6 +14,7 @@ from app.schemas.taxonomy import (
     TaxonomyState,
 )
 from app.services.catalog.admin_editor_service import AdminEditorService
+from app.services.catalog.product_write_service import ProductWriteService
 from app.services.catalog.filter_assignment_service import ProductFilterAssignmentService
 from app.services.catalog.taxonomy_service import TaxonomyService
 
@@ -693,4 +694,119 @@ def test_taxonomy_service_sanitizes_showcase_category_rules_and_order() -> None:
         assert categories_by_code["sale"].attachments == []
     finally:
         service.replace_state(original_state)
+        db.close()
+
+
+def _create_manual_product_for_taxonomy(db, *, marker: str, index: int) -> int:
+    return ProductWriteService(db).create_manual_product(
+        {
+            "title": f"Taxonomy pagination {marker} {index}",
+            "description_text": "Taxonomy pagination test",
+            "designer_name": f"Taxonomy pagination designer {marker}",
+            "source_category_name": "Category",
+            "gender": "unisex",
+            "availability_mode": "in_stock",
+            "visibility_status": "visible",
+            "orderability_status": "orderable",
+            "variants": [{"title": "Default", "price": 1000, "currency": "RUB", "available": True}],
+            "manual_image_asset_ids": [],
+            "manual_weight_grams": 500,
+            "filter_slugs": [],
+            "custom_catalog_slugs": [],
+        }
+    )
+
+
+def test_admin_editor_paginates_manual_products_and_saves_ids(monkeypatch) -> None:
+    import app.services.catalog.admin_editor_service as admin_editor_service_module
+
+    monkeypatch.setattr(admin_editor_service_module, "TAXONOMY_MANUAL_PRODUCTS_PAGE_SIZE", 2)
+    db = SessionLocal()
+    taxonomy = TaxonomyService(db)
+    editor = AdminEditorService(db)
+    original_state = _clone_state(taxonomy.get_state())
+    suffix = uuid4().hex[:8]
+    filter_slug = f"manual-pagination-filter-{suffix}"
+    catalog_slug = f"manual-pagination-catalog-{suffix}"
+    product_ids: list[int] = []
+    try:
+        product_ids = [
+            _create_manual_product_for_taxonomy(db, marker=suffix, index=index)
+            for index in range(3)
+        ]
+        sorted_product_ids = sorted(product_ids)
+        taxonomy.replace_state(
+            TaxonomyState(
+                filters=[
+                    TaxonomyFilterNode(
+                        slug=filter_slug,
+                        title=f"Manual Pagination Filter {suffix}",
+                        node_kind="filter",
+                        manual_product_ids=sorted_product_ids,
+                    )
+                ],
+                custom_catalogs=[
+                    TaxonomyCustomCatalog(
+                        slug=catalog_slug,
+                        title=f"Manual Pagination Catalog {suffix}",
+                        product_ids=sorted_product_ids,
+                    )
+                ],
+                showcase_categories=_blank_showcase_categories(original_state),
+            )
+        )
+
+        state = editor.list_taxonomy_editor_state()
+        filter_node = next(item for item in state["filters"] if str(item.get("slug") or "") == filter_slug)
+        catalog_node = next(item for item in state["custom_catalogs"] if str(item.get("slug") or "") == catalog_slug)
+        assert filter_node["rules"]["manual_product_ids"] == sorted_product_ids
+        assert [item["product_id"] for item in filter_node["rules"]["manual_products"]] == sorted_product_ids[:2]
+        assert catalog_node["manual_product_ids"] == sorted_product_ids
+        assert [item["product_id"] for item in catalog_node["manual_products"]] == sorted_product_ids[:2]
+
+        filter_page = editor.list_taxonomy_manual_products(
+            scope="filter",
+            node_id=int(filter_node["id"]),
+            offset=2,
+            limit=2,
+        )
+        assert filter_page["total"] == 3
+        assert filter_page["offset"] == 2
+        assert filter_page["limit"] == 2
+        assert filter_page["has_more"] is False
+        assert [item["product_id"] for item in filter_page["items"]] == sorted_product_ids[2:]
+
+        catalog_page = editor.list_taxonomy_manual_products(
+            scope="custom_catalog",
+            node_id=int(catalog_node["id"]),
+            offset=2,
+            limit=2,
+        )
+        assert catalog_page["total"] == 3
+        assert [item["product_id"] for item in catalog_page["items"]] == sorted_product_ids[2:]
+
+        # Новый клиент присылает только полный список id: карточки с первой
+        # страницы не должны влиять на сохранённый состав.
+        filter_node["rules"]["manual_product_ids"] = sorted_product_ids[1:]
+        saved = editor.save_taxonomy_editor_state(state)
+        saved_filter = next(item for item in saved["filters"] if str(item.get("slug") or "") == filter_slug)
+        assert saved_filter["rules"]["manual_product_ids"] == sorted_product_ids[1:]
+        assert [item["product_id"] for item in saved_filter["rules"]["manual_products"]] == sorted_product_ids[1:]
+
+        # Старый формат без manual_product_ids продолжает работать через manual_products.
+        legacy_state = editor.list_taxonomy_editor_state()
+        legacy_filter = next(item for item in legacy_state["filters"] if str(item.get("slug") or "") == filter_slug)
+        legacy_filter["rules"].pop("manual_product_ids", None)
+        legacy_filter["rules"]["manual_products"] = [
+            {"product_id": product_id} for product_id in sorted_product_ids[:2]
+        ]
+        legacy_saved = editor.save_taxonomy_editor_state(legacy_state)
+        legacy_saved_filter = next(item for item in legacy_saved["filters"] if str(item.get("slug") or "") == filter_slug)
+        assert legacy_saved_filter["rules"]["manual_product_ids"] == sorted_product_ids[:2]
+    finally:
+        taxonomy.replace_state(original_state)
+        db.flush()
+        for product_id in product_ids:
+            ProductWriteService(db).delete_manual_product(product_id=product_id)
+        db.commit()
         db.close()

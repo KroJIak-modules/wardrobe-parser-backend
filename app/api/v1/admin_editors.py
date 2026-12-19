@@ -187,9 +187,25 @@ def search_admin_taxonomy_editor_product_library(
     return {"items": AdminEditorService(db).search_taxonomy_product_library(query=q, limit=limit)}
 
 
+@router.get("/admin/taxonomy/editor/manual-products", dependencies=[Depends(require_permission("control.categories.read"))])
+def list_admin_taxonomy_editor_manual_products(
+    scope: str = Query(..., pattern="^(filter|custom_catalog)$"),
+    node_id: int = Query(..., ge=1),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=12, ge=1, le=50),
+    db: Session = Depends(get_db),
+) -> dict:
+    return AdminEditorService(db).list_taxonomy_manual_products(
+        scope=scope,
+        node_id=node_id,
+        offset=offset,
+        limit=limit,
+    )
+
+
 @router.put("/admin/taxonomy/editor", dependencies=[Depends(require_permission("control.categories.edit"))])
 def save_admin_taxonomy_editor_state(payload: AdminTaxonomyEditorPayload, db: Session = Depends(get_db)) -> dict:
-    result = AdminEditorService(db).save_taxonomy_editor_state(payload.model_dump())
+    result = AdminEditorService(db).save_taxonomy_editor_state(payload.model_dump(exclude_unset=True))
     db.commit()
     return result
 
