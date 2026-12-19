@@ -800,7 +800,7 @@ class PricingSettingsService:
                 else None
             ),
             auto_sync_last_status=(str(getattr(entity, "auto_sync_last_status", "") or "").strip() or None),
-            auto_sync_last_error=(str(getattr(entity, "auto_sync_last_error", "") or "").strip() or None),
+            auto_sync_last_error=(str(getattr(entity, "auto_sync_last_error", "") or "").strip().rstrip(".").rstrip() or None),
         )
 
     def update_admin_ui_settings(self, payload: AdminUiSettingsUpdateRequest) -> AdminUiSettingsResponse:

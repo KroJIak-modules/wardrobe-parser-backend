@@ -72,7 +72,7 @@ class SyncJobService:
         elif status == "failed":
             entity.auto_sync_last_status = "failed"
             entity.auto_sync_last_finished_at = finished_at
-            message = str(error_message or getattr(job, "error_message", None) or "").strip()
+            message = str(error_message or getattr(job, "error_message", None) or "").strip().rstrip(".").rstrip()
             entity.auto_sync_last_error = message[:1024] or None
             # Auto-sync is never more frequent than once per hour. A retry is
             # allowed only earlier than the next regular run, never later.
@@ -273,7 +273,7 @@ class SyncJobService:
                     "title": (
                         error_message
                         if (is_source_failure or is_source_warning)
-                        else "Часть товаров сохранена как недоступная: в данных не хватает обязательной информации."
+                        else "Часть товаров сохранена как недоступная: в данных не хватает обязательной информации"
                     ),
                     "affected_products": sum(issue_counts.values()),
                     "reasons": reasons,
@@ -417,7 +417,7 @@ class SyncJobService:
             )
             response.raise_for_status()
         except requests.RequestException as exc:
-            raise ValidationError(humanize_sync_error(str(exc), exc.__class__.__name__) or "Сервис синхронизации временно недоступен.") from exc
+            raise ValidationError(humanize_sync_error(str(exc), exc.__class__.__name__) or "Сервис синхронизации временно недоступен") from exc
         payload = response.json()
         service_job_id = str(payload.get("job_id") or "").strip()
         if not service_job_id:
@@ -744,7 +744,7 @@ class SyncJobService:
                     final_status = cls._normalize_job_status(service_status)
                     error_message = humanize_sync_error(str(status_payload.get("error") or "").strip() or None)
                     if final_status == "failed" and not error_message:
-                        error_message = "Синхронизация завершилась с ошибкой. Проверь проблемы по источникам ниже."
+                        error_message = "Синхронизация завершилась с ошибкой. Проверь проблемы по источникам ниже"
                     break
                 time.sleep(2.0)
 
@@ -789,7 +789,7 @@ class SyncJobService:
                 if job_lost:
                     # Сервис перезапустился и потерял задание: это не ошибка
                     # наших данных, сообщаем прямо.
-                    job.error_message = "Сервис синхронизации перезапустился, запуск прерван."
+                    job.error_message = "Сервис синхронизации перезапустился, запуск прерван"
                     job.current_stage_code = "service_restarted"
                     job.current_stage_label = "Синхронизация прервана перезапуском сервиса"
                 else:
@@ -802,7 +802,7 @@ class SyncJobService:
                     db,
                     backend_job_id=int(job.id),
                     error_code=normalize_sync_error_code(job.error_message) or "source_failed",
-                    error_message=job.error_message or "Синхронизация остановлена из-за ошибки.",
+                    error_message=job.error_message or "Синхронизация остановлена из-за ошибки",
                     finished_at=job.finished_at,
                 )
                 cls._sync_auto_sync_status_from_job(db, job, error_message=job.error_message)
@@ -830,10 +830,13 @@ class SyncJobService:
             or str(getattr(job, "last_source_name", None) or "").strip()
             or None
         )
+        stage_detail = str(getattr(job, "current_stage_detail", None) or "").strip()
+        if job_status == "failed" and stage_detail:
+            stage_detail = stage_detail.rstrip(".").rstrip()
         stage_payload = {
             "code": str(getattr(job, "current_stage_code", None) or "").strip() or None,
             "label": str(getattr(job, "current_stage_label", None) or "").strip() or None,
-            "detail": str(getattr(job, "current_stage_detail", None) or "").strip() or None,
+            "detail": stage_detail or None,
             "updated_at": job.current_stage_updated_at.isoformat() if getattr(job, "current_stage_updated_at", None) else None,
         }
         if not stage_payload["label"]:

@@ -74,7 +74,7 @@ def forward_service_request(request: Request, path: str, body: bytes) -> Respons
     except requests.RequestException as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=humanize_sync_error(str(exc), exc.__class__.__name__) or "Сервис временно недоступен.",
+            detail=humanize_sync_error(str(exc), exc.__class__.__name__) or "Сервис временно недоступен",
         ) from exc
 
     return Response(

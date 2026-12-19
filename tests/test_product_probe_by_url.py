@@ -131,7 +131,7 @@ def test_probe_service_product_returns_human_temporary_error_after_all_retries(m
     try:
         _probe_service_product("https://www.grailed.com/listings/97410893-kapital-kapital-knit-32-red-blue-shirt")
     except ValidationError as exc:
-        assert str(exc) == "Источник временно оборвал загрузку страницы товара. Попробуй повторить еще раз."
+        assert str(exc) == "Источник временно оборвал загрузку страницы товара. Попробуй повторить еще раз"
     else:
         raise AssertionError("ValidationError not raised")
 
@@ -167,7 +167,7 @@ def test_probe_service_product_keeps_not_found_for_real_missing_item(monkeypatch
     try:
         _probe_service_product("https://www.grailed.com/listings/missing-item")
     except NotFoundError as exc:
-        assert str(exc) == "Товар по ссылке не найден или уже удалён с сайта."
+        assert str(exc) == "Товар по ссылке не найден или уже удалён с сайта"
     else:
         raise AssertionError("NotFoundError not raised")
 
@@ -182,7 +182,7 @@ def test_probe_service_product_returns_human_message_when_previous_probe_still_r
     try:
         _probe_service_product("https://www.grailed.com/listings/97410893-kapital-kapital-knit-32-red-blue-shirt")
     except ValidationError as exc:
-        assert str(exc) == "Предыдущая проверка ссылки еще не завершилась. Подожди немного и попробуй снова."
+        assert str(exc) == "Предыдущая проверка ссылки еще не завершилась. Подожди немного и попробуй снова"
     else:
         raise AssertionError("ValidationError not raised")
 
@@ -288,7 +288,7 @@ def test_probe_maps_unsupported_host_to_human_error(monkeypatch) -> None:
     try:
         _probe_service_product("https://example.com/products/test")
     except ValidationError as exc:
-        assert str(exc) == "Этот сайт не подключён как источник. Добавь источник в настройках или заполни карточку вручную."
+        assert str(exc) == "Этот сайт не подключён как источник. Добавь источник в настройках или заполни карточку вручную"
     else:
         raise AssertionError("ValidationError not raised")
 
@@ -303,6 +303,6 @@ def test_probe_maps_service_connection_error_to_human_error(monkeypatch) -> None
     try:
         _probe_service_product("https://www.grailed.com/listings/97410893")
     except ValidationError as exc:
-        assert str(exc) == "Сервис синхронизации временно недоступен. Попробуй повторить проверку позже."
+        assert str(exc) == "Сервис синхронизации временно недоступен. Попробуй повторить проверку позже"
     else:
         raise AssertionError("ValidationError not raised")

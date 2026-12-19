@@ -1,6 +1,15 @@
 from __future__ import annotations
 
 
+def _strip_trailing_period(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    while text.endswith("."):
+        text = text[:-1].rstrip()
+    return text or None
+
+
 _SOURCE_CAPTCHA_MARKERS = (
     "source_captcha",
     "captcha_required",
@@ -272,7 +281,7 @@ def normalize_sync_error_code(error_message: str | None, error_code: str | None 
     return code or None
 
 
-def humanize_sync_error(error_message: str | None, error_code: str | None = None) -> str | None:
+def _humanize_sync_error(error_message: str | None, error_code: str | None = None) -> str | None:
     raw = str(error_message or "").strip()
     code = normalize_sync_error_code(raw, error_code)
     if not raw and not code:
@@ -320,7 +329,11 @@ def humanize_sync_error(error_message: str | None, error_code: str | None = None
     return raw or None
 
 
-def humanize_probe_failure(error_message: str | None, error_code: str | None = None) -> str:
+def humanize_sync_error(error_message: str | None, error_code: str | None = None) -> str | None:
+    return _strip_trailing_period(_humanize_sync_error(error_message, error_code))
+
+
+def _humanize_probe_failure(error_message: str | None, error_code: str | None = None) -> str:
     raw = str(error_message or "").strip()
     code = normalize_sync_error_code(raw, error_code)
     if code == "source_captcha":
@@ -352,3 +365,7 @@ def humanize_probe_failure(error_message: str | None, error_code: str | None = N
     if code:
         return humanize_sync_error(raw, error_code) or "Не удалось загрузить товар по ссылке. Попробуй позже или заполни карточку вручную."
     return raw or "Не удалось загрузить товар по ссылке. Попробуй позже или заполни карточку вручную."
+
+
+def humanize_probe_failure(error_message: str | None, error_code: str | None = None) -> str | None:
+    return _strip_trailing_period(_humanize_probe_failure(error_message, error_code))

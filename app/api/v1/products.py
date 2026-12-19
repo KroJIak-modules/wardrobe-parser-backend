@@ -267,7 +267,7 @@ def _extract_probe_failure(events: list[dict], status_payload: dict) -> tuple[st
 
 def _probe_temporary_failure_message(error_message: str | None, error_code: str | None = None) -> str:
     if _looks_like_probe_transport_failure(error_message or ""):
-        return "Источник временно оборвал загрузку страницы товара. Попробуй повторить еще раз."
+        return "Источник временно оборвал загрузку страницы товара. Попробуй повторить еще раз"
     return humanize_probe_failure(error_message, error_code)
 
 
@@ -296,18 +296,18 @@ def _probe_service_product(url: str) -> dict:
             status_code = int(create_res.status_code)
             detail = _extract_response_detail(create_res)
             if status_code == 409:
-                raise ValidationError("Предыдущая проверка ссылки еще не завершилась. Подожди немного и попробуй снова.")
+                raise ValidationError("Предыдущая проверка ссылки еще не завершилась. Подожди немного и попробуй снова")
             if status_code == 400 and detail.startswith("source for host not found"):
-                raise ValidationError("Этот сайт не подключён как источник. Добавь источник в настройках или заполни карточку вручную.")
+                raise ValidationError("Этот сайт не подключён как источник. Добавь источник в настройках или заполни карточку вручную")
             if status_code == 400 and detail == "product_url_not_product_page":
-                raise ValidationError("Ссылка ведёт не на карточку товара. Проверь ссылку и попробуй снова.")
+                raise ValidationError("Ссылка ведёт не на карточку товара. Проверь ссылку и попробуй снова")
             if status_code >= 500:
-                raise ValidationError("Сервис синхронизации временно недоступен. Попробуй повторить проверку позже.")
-            raise ValidationError("Не удалось запустить проверку ссылки. Проверь ссылку и попробуй снова.")
+                raise ValidationError("Сервис синхронизации временно недоступен. Попробуй повторить проверку позже")
+            raise ValidationError("Не удалось запустить проверку ссылки. Проверь ссылку и попробуй снова")
         create_payload = create_res.json() if isinstance(create_res.json(), dict) else {}
         job_id = str(create_payload.get("job_id") or "").strip()
         if not job_id:
-            raise ValidationError("Сервис синхронизации не смог начать проверку ссылки. Попробуй повторить позже.")
+            raise ValidationError("Сервис синхронизации не смог начать проверку ссылки. Попробуй повторить позже")
 
         status_payload: dict = {}
         status_value = ""
@@ -318,11 +318,11 @@ def _probe_service_product(url: str) -> dict:
                 raise ValidationError(humanize_probe_failure(str(exc), exc.__class__.__name__)) from exc
             status_code = int(getattr(status_res, "status_code", 0) or 0)
             if status_code == 404:
-                raise ValidationError("Сервис синхронизации перезапустился во время проверки. Попробуй ещё раз.")
+                raise ValidationError("Сервис синхронизации перезапустился во время проверки. Попробуй ещё раз")
             if status_code >= 500:
-                raise ValidationError("Сервис синхронизации временно недоступен. Попробуй повторить проверку позже.")
+                raise ValidationError("Сервис синхронизации временно недоступен. Попробуй повторить проверку позже")
             if status_code >= 400:
-                raise ValidationError("Не удалось проверить статус загрузки товара. Попробуй ещё раз.")
+                raise ValidationError("Не удалось проверить статус загрузки товара. Попробуй ещё раз")
             status_payload = status_res.json() if isinstance(status_res.json(), dict) else {}
             status_value = str(status_payload.get("status") or "").strip().lower()
             if status_value in {"completed", "failed", "canceled"}:
@@ -331,15 +331,15 @@ def _probe_service_product(url: str) -> dict:
 
         if status_value not in {"completed", "failed", "canceled"}:
             _cancel_probe_job(job_id)
-            raise ValidationError("Источник отвечает слишком долго. Попробуй повторить еще раз позже.")
+            raise ValidationError("Источник отвечает слишком долго. Попробуй повторить еще раз позже")
 
         try:
             events = _fetch_probe_job_events(job_id)
         except requests.HTTPError as exc:
             response = getattr(exc, "response", None)
             if response is not None and int(getattr(response, "status_code", 0) or 0) == 404:
-                raise ValidationError("Сервис синхронизации перезапустился во время проверки. Попробуй ещё раз.") from exc
-            raise ValidationError("Сервис синхронизации временно недоступен. Попробуй повторить проверку позже.") from exc
+                raise ValidationError("Сервис синхронизации перезапустился во время проверки. Попробуй ещё раз") from exc
+            raise ValidationError("Сервис синхронизации временно недоступен. Попробуй повторить проверку позже") from exc
         except requests.RequestException as exc:
             raise ValidationError(humanize_probe_failure(str(exc), exc.__class__.__name__)) from exc
         _ack_probe_job(job_id)
@@ -363,7 +363,7 @@ def _probe_service_product(url: str) -> dict:
         raise ValidationError(humanize_probe_failure(last_failure_message, last_failure_kind))
     raise ValidationError(
         "Не удалось распознать товар на странице: сайт вернул пустую или неполную карточку. "
-        "Попробуй позже или заполни карточку вручную."
+        "Попробуй позже или заполни карточку вручную"
     )
 
 

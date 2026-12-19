@@ -12,24 +12,34 @@ from app.services.catalog.sync_error_humanizer import humanize_probe_failure, hu
 from app.services.catalog.sync_job_service import SyncJobService
 
 
+def test_humanize_sync_error_has_no_trailing_period() -> None:
+    assert humanize_sync_error("backend_restarted", "backend_restarted") == (
+        "Синхронизация прервалась из-за перезапуска сервера"
+    )
+    assert humanize_sync_error("Синхронизация прервалась из-за перезапуска сервера.") == (
+        "Синхронизация прервалась из-за перезапуска сервера"
+    )
+    assert not humanize_sync_error("service api unavailable: ChunkedEncodingError").endswith(".")
+
+
 def test_humanize_sync_error_translates_service_connection_failure() -> None:
     raw = (
         "HTTPConnectionPool(host='service', port=8000): Max retries exceeded with url: /api/v1/sync/jobs/123 "
         "(Caused by NewConnectionError(\"HTTPConnection(host='service', port=8000): "
         "Failed to establish a new connection: [Errno 111] Connection refused\"))"
     )
-    assert humanize_sync_error(raw) == "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже."
+    assert humanize_sync_error(raw) == "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже"
 
 
 def test_humanize_sync_error_translates_source_access_block() -> None:
     assert humanize_sync_error("storefront_blocked: Cloudflare captcha") == (
-        "Сайт источника требует пройти проверку Cloudflare или капчу. Попробуй повторить позже."
+        "Сайт источника требует пройти проверку Cloudflare или капчу. Попробуй повторить позже"
     )
 
 
 def test_humanize_sync_error_translates_source_configuration_failure() -> None:
     assert humanize_sync_error("Missing source.config.strategy_sequence") == (
-        "Настройки источника требуют проверки. Синхронизация этого источника не выполнена."
+        "Настройки источника требуют проверки. Синхронизация этого источника не выполнена"
     )
 
 
@@ -169,7 +179,7 @@ def test_sync_job_start_returns_human_message_when_service_unavailable(monkeypat
         try:
             SyncJobService(db).start_job(triggered_by_admin_user_id=None, source_keys=[source_key], trigger_kind="manual")
         except ValidationError as exc:
-            assert str(exc) == "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже."
+            assert str(exc) == "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже"
         else:
             raise AssertionError("ValidationError not raised")
     finally:
@@ -213,7 +223,7 @@ def test_source_payload_hides_technical_last_error_message() -> None:
 
         payload = _source_payload(source, {})
 
-        assert payload["last_error_message"] == "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже."
+        assert payload["last_error_message"] == "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже"
     finally:
         db.rollback()
         db.close()
@@ -242,7 +252,7 @@ def test_sync_job_serialize_hides_technical_error_message() -> None:
 
         payload = SyncJobService(db).serialize_job(int(job.id))
 
-        assert payload["error"] == "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже."
+        assert payload["error"] == "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже"
     finally:
         if job_id is not None:
             db.query(SyncJob).filter(SyncJob.id == job_id).delete(synchronize_session=False)
@@ -302,7 +312,7 @@ def test_completed_job_exposes_source_product_issues_as_warnings() -> None:
                 "source_id": str(source_id),
                 "source_name": source_key,
                 "kind": "product_validation",
-                "title": "Часть товаров сохранена как недоступная: в данных не хватает обязательной информации.",
+                "title": "Часть товаров сохранена как недоступная: в данных не хватает обязательной информации",
                 "affected_products": 2,
                 "reasons": [{"code": "missing_price", "label": "не указана цена", "count": 2}],
             }
@@ -367,7 +377,7 @@ def test_skipped_source_is_reported_as_warning_not_failure() -> None:
                 "source_id": str(source_id),
                 "source_name": source_key,
                 "kind": "source_password_required",
-                "title": "Витрина источника закрыта паролем: товары этого источника не обновлялись.",
+                "title": "Витрина источника закрыта паролем: товары этого источника не обновлялись",
                 "affected_products": 0,
                 "reasons": [],
             }
@@ -421,7 +431,7 @@ def test_processing_a_skipped_source_does_not_break_the_run() -> None:
         source_run = db.query(SyncJobSourceRun).filter(SyncJobSourceRun.sync_job_id == job_id).one()
         assert source_run.status == "skipped"
         assert source_run.error_code == "source_password_required"
-        assert source_run.error_message == "Витрина источника закрыта паролем: товары этого источника не обновлялись."
+        assert source_run.error_message == "Витрина источника закрыта паролем: товары этого источника не обновлялись"
 
         payload = SyncJobService(db).serialize_job(job_id)
         assert payload["status"] == "running"
@@ -655,9 +665,9 @@ def test_humanize_probe_failure_covers_distinct_failure_modes() -> None:
 def test_humanize_sync_error_separates_source_unavailable_from_service_unavailable() -> None:
     assert humanize_sync_error(
         "HTTPConnectionPool(host='www.grailed.com', port=443): Max retries exceeded (Caused by NameResolutionError)"
-    ) == "Сайт источника временно недоступен. Попробуй повторить позже."
+    ) == "Сайт источника временно недоступен. Попробуй повторить позже"
     assert humanize_sync_error("service api unavailable: ChunkedEncodingError") == (
-        "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже."
+        "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже"
     )
 
 
@@ -685,7 +695,7 @@ def test_scheduled_job_updates_auto_sync_status_and_retries_after_failure() -> N
             status="failed",
             total_sources=1,
             finished_at=now,
-            error_message="Сервис синхронизации временно недоступен. Попробуй повторить запуск позже.",
+            error_message="Сервис синхронизации временно недоступен. Попробуй повторить запуск позже",
         )
         db.add(job)
         db.flush()
@@ -711,7 +721,7 @@ def test_scheduled_job_updates_auto_sync_status_and_retries_after_failure() -> N
         # Retry must never be scheduled later than the next regular run.
         job.status = "failed"
         job.finished_at = now
-        job.error_message = "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже."
+        job.error_message = "Сервис синхронизации временно недоступен. Попробуй повторить запуск позже"
         regular_next = now + timedelta(minutes=10)
         entity.auto_sync_next_run_at = regular_next
         SyncJobService._sync_auto_sync_status_from_job(db, job, error_message=job.error_message)
