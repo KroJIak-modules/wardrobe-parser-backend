@@ -113,7 +113,7 @@ class Settings(BaseSettings):
         validation_alias="FILTER_ASSIGNMENT_WORKER_IDLE_SEC",
     )
     filter_assignment_worker_batch_size: int = Field(
-        default=500,
+        default=2000,
         ge=1,
         le=10000,
         validation_alias="FILTER_ASSIGNMENT_WORKER_BATCH_SIZE",

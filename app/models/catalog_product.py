@@ -275,6 +275,7 @@ class FilterAssignmentRuntimeState(Base):
     rebuild_requested_at = Column(DateTime(timezone=True), nullable=True)
     rebuild_started_at = Column(DateTime(timezone=True), nullable=True)
     rebuild_completed_at = Column(DateTime(timezone=True), nullable=True)
+    pending_filter_slugs = Column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
     last_error = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())

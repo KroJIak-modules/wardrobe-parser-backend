@@ -543,10 +543,7 @@ def test_rebuild_pending_revision_tracks_real_progress(monkeypatch) -> None:
 
         monkeypatch.setattr(service.products, "list_active_product_ids_after", fake_list_active_product_ids_after)
         monkeypatch.setattr(service, "_enabled_filter_specs", lambda: [])
-        monkeypatch.setattr(
-            "app.services.settings.weight_rule_service.WeightRuleService.enqueue_all_active_products",
-            lambda self: 0,
-        )
+        monkeypatch.setattr(service, "_enqueue_weight_recalc_for_product_ids", lambda product_ids: None)
 
         assert service.rebuild_pending_revision(batch_size=2) == 1
 

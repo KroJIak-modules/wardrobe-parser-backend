@@ -207,6 +207,20 @@ def _run_filter_assignment_rebuild_once(batch_size: int) -> int:
         db.close()
 
 
+def _run_filter_assignment_filter_changes_once(batch_size: int) -> int:
+    db = SessionLocal()
+    try:
+        processed = ProductFilterAssignmentService(db).process_pending_filter_changes(batch_size=batch_size)
+        if processed > 0:
+            logger.info("Filter assignment incremental recalculation done for %s products", processed)
+        return int(processed)
+    except Exception as exc:  # pragma: no cover - worker runtime guard
+        logger.exception("Filter assignment incremental recalculation failed: %s", exc)
+        return 0
+    finally:
+        db.close()
+
+
 def _run_filter_assignment_refresh_once(batch_size: int) -> int:
     queue = ProductFilterAssignmentQueue()
     product_ids = queue.pop_ready_batch(
@@ -370,8 +384,12 @@ def run_forever() -> None:
             if rebuilt_revision > 0:
                 next_filter_assignment_at = now + 1
             else:
-                processed = _run_filter_assignment_refresh_once(filter_assignment_batch_size)
-                next_filter_assignment_at = now + (1 if processed > 0 else filter_assignment_idle_sec)
+                incremental_processed = _run_filter_assignment_filter_changes_once(filter_assignment_batch_size)
+                if incremental_processed > 0:
+                    next_filter_assignment_at = now + 1
+                else:
+                    processed = _run_filter_assignment_refresh_once(filter_assignment_batch_size)
+                    next_filter_assignment_at = now + (1 if processed > 0 else filter_assignment_idle_sec)
         if now >= next_site_sort_price_at:
             rebuilt = _run_site_sort_price_rebuild_once(site_sort_price_batch_size)
             if rebuilt > 0:

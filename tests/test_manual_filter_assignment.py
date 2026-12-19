@@ -108,19 +108,17 @@ def test_manual_only_plan_tracks_only_changed_manual_products() -> None:
         current_state=current,
         next_state=next_state,
     )
-    assert plan.mode == "partial"
-    assert plan.manual_only is True
-    assert plan.filter_slugs == ("tops",)
-    assert plan.product_ids == (1, 2, 3)
+    assert plan.filter_slugs == ()
+    assert plan.manual_product_ids == (1, 2, 3)
 
-    keyword_changed = TaxonomyState.model_validate(next_state.model_dump())
+    keyword_changed = TaxonomyState.model_validate(current.model_dump())
     keyword_changed.filters[0].children[0].title_keywords = ["tee"]
     keyword_plan = TaxonomyService._build_filter_assignment_update_plan(  # noqa: SLF001
         current_state=current,
         next_state=keyword_changed,
     )
-    assert keyword_plan.mode == "partial"
-    assert keyword_plan.manual_only is False
+    assert keyword_plan.filter_slugs == ("tops",)
+    assert keyword_plan.manual_product_ids == ()
 
 
 def test_manual_product_add_and_remove_apply_immediately_in_current_revision(monkeypatch) -> None:
@@ -216,12 +214,12 @@ def test_manual_product_add_and_remove_apply_immediately_in_current_revision(mon
         assert leaf_payload is not None
         leaf_payload.manual_product_ids = [int(product.id)]
 
-        enqueue_all_calls: list[int] = []
+        scheduled_slugs: list[tuple[str, ...]] = []
         full_rebuild_calls: list[str] = []
         monkeypatch.setattr(
             ProductFilterAssignmentService,
-            "enqueue_all_active_product_ids_after_commit",
-            lambda self, batch_size=5000: enqueue_all_calls.append(int(batch_size)) or 0,
+            "schedule_filter_slugs",
+            lambda self, slugs: scheduled_slugs.append(tuple(sorted(slugs))) or 0,
         )
         monkeypatch.setattr(
             ProductFilterAssignmentService,
@@ -240,7 +238,7 @@ def test_manual_product_add_and_remove_apply_immediately_in_current_revision(mon
         assert assignment is not None
         assert assignment.filter_slug == leaf_slug
         assert int(assignment.manual_rank or 0) == 1
-        assert enqueue_all_calls == []
+        assert scheduled_slugs == []
         assert full_rebuild_calls == []
 
         # Удаление ручного закрепления тоже сразу пересчитывает только этот товар.
@@ -261,7 +259,7 @@ def test_manual_product_add_and_remove_apply_immediately_in_current_revision(mon
             .one_or_none()
             is None
         )
-        assert enqueue_all_calls == []
+        assert scheduled_slugs == []
         assert full_rebuild_calls == []
     finally:
         db.rollback()

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from typing import Literal
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
@@ -40,11 +39,40 @@ from app.services.catalog.showcase_state_cache import state_cache
 
 
 @dataclass(frozen=True, slots=True)
+class _LeafFilterSnapshot:
+    is_enabled: bool
+    restrict_by_gender: bool
+    local_keywords: tuple[str, ...]
+    title_keywords: tuple[str, ...]
+    manual_product_ids: tuple[int, ...]
+    allowed_genders: tuple[str, ...]
+
+    @property
+    def active(self) -> bool:
+        return bool(
+            self.is_enabled
+            and (self.local_keywords or self.title_keywords or self.manual_product_ids)
+        )
+
+    @property
+    def has_keywords(self) -> bool:
+        return bool(self.local_keywords or self.title_keywords)
+
+    @property
+    def match_signature(self) -> tuple:
+        return (
+            self.is_enabled,
+            self.restrict_by_gender,
+            self.local_keywords,
+            self.title_keywords,
+            self.allowed_genders if self.restrict_by_gender else (),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class _FilterAssignmentUpdatePlan:
-    mode: Literal["none", "partial", "full"]
     filter_slugs: tuple[str, ...] = ()
-    manual_only: bool = False
-    product_ids: tuple[int, ...] = ()
+    manual_product_ids: tuple[int, ...] = ()
 
 
 class TaxonomyService:
@@ -615,91 +643,82 @@ class TaxonomyService:
         }
 
     @classmethod
+    def _leaf_filter_snapshots(cls, state: TaxonomyState) -> dict[str, _LeafFilterSnapshot]:
+        rules_by_slug = cls._leaf_rule_signatures_by_slug(state)
+        allowed_genders_by_slug = cls._allowed_genders_by_leaf_slug(state)
+        snapshots: dict[str, _LeafFilterSnapshot] = {}
+        for slug, signature in rules_by_slug.items():
+            is_enabled, restrict_by_gender, local_keywords, title_keywords, manual_product_ids = signature
+            snapshots[slug] = _LeafFilterSnapshot(
+                is_enabled=bool(is_enabled),
+                restrict_by_gender=bool(restrict_by_gender),
+                local_keywords=tuple(local_keywords),
+                title_keywords=tuple(title_keywords),
+                manual_product_ids=tuple(manual_product_ids),
+                allowed_genders=tuple(allowed_genders_by_slug.get(slug, ())),
+            )
+        return snapshots
+
+    @classmethod
     def _build_filter_assignment_update_plan(
         cls,
         *,
         current_state: TaxonomyState,
         next_state: TaxonomyState,
     ) -> _FilterAssignmentUpdatePlan:
-        current_leaf_rules = cls._leaf_rule_signatures_by_slug(current_state)
-        next_leaf_rules = cls._leaf_rule_signatures_by_slug(next_state)
-        if set(current_leaf_rules.keys()) != set(next_leaf_rules.keys()):
-            return _FilterAssignmentUpdatePlan(mode="full")
-        if cls._allowed_genders_by_leaf_slug(current_state) != cls._allowed_genders_by_leaf_slug(next_state):
-            return _FilterAssignmentUpdatePlan(mode="full")
-        changed_leaf_slugs = tuple(
-            sorted(
-                slug
-                for slug in next_leaf_rules
-                if current_leaf_rules.get(slug) != next_leaf_rules.get(slug)
-            )
+        current_snapshots = cls._leaf_filter_snapshots(current_state)
+        next_snapshots = cls._leaf_filter_snapshots(next_state)
+        dirty_filter_slugs: set[str] = set()
+        immediate_manual_product_ids: set[int] = set()
+
+        for slug in sorted(set(current_snapshots) | set(next_snapshots)):
+            current = current_snapshots.get(slug)
+            nxt = next_snapshots.get(slug)
+            current_manual = set(current.manual_product_ids) if current is not None else set()
+            next_manual = set(nxt.manual_product_ids) if nxt is not None else set()
+            if current_manual != next_manual:
+                immediate_manual_product_ids.update(current_manual)
+                immediate_manual_product_ids.update(next_manual)
+
+            current_active = bool(current is not None and current.active)
+            next_active = bool(nxt is not None and nxt.active)
+            if current is None:
+                if nxt is not None and next_active and nxt.has_keywords:
+                    dirty_filter_slugs.add(slug)
+                continue
+            if nxt is None:
+                if current_active:
+                    dirty_filter_slugs.add(slug)
+                continue
+            if current.match_signature != nxt.match_signature and (current_active or next_active):
+                dirty_filter_slugs.add(slug)
+
+        return _FilterAssignmentUpdatePlan(
+            filter_slugs=tuple(sorted(dirty_filter_slugs)),
+            manual_product_ids=tuple(sorted(immediate_manual_product_ids)),
         )
-        if not changed_leaf_slugs:
-            return _FilterAssignmentUpdatePlan(mode="none")
-        manual_only = True
-        affected_product_ids: set[int] = set()
-        for slug in changed_leaf_slugs:
-            current_signature = current_leaf_rules.get(slug) or ()
-            next_signature = next_leaf_rules.get(slug) or ()
-            # Первые четыре поля — правила сопоставления. Если менялись
-            # только ручные товары, пересчитываем лишь затронутые товары.
-            if current_signature[:4] != next_signature[:4]:
-                manual_only = False
-                break
-            current_manual = set(current_signature[4]) if len(current_signature) > 4 else set()
-            next_manual = set(next_signature[4]) if len(next_signature) > 4 else set()
-            # Пересчитываем все ручные товары затронутого фильтра: так
-            # заодно исправляются старые расхождения в назначениях.
-            affected_product_ids.update(current_manual)
-            affected_product_ids.update(next_manual)
-        if manual_only:
-            return _FilterAssignmentUpdatePlan(
-                mode="partial",
-                filter_slugs=changed_leaf_slugs,
-                manual_only=True,
-                product_ids=tuple(sorted(affected_product_ids)),
-            )
-        return _FilterAssignmentUpdatePlan(mode="partial", filter_slugs=changed_leaf_slugs)
 
     def _schedule_filter_assignment_update(self, plan: _FilterAssignmentUpdatePlan) -> None:
         assignments = ProductFilterAssignmentService(self.db)
-        runtime_state = assignments.get_runtime_state()
-        target_revision = int(runtime_state.target_revision or 0)
-        applied_revision = int(runtime_state.applied_revision or 0)
-        rebuild_running = runtime_state.rebuild_started_at is not None
-        rebuild_pending = target_revision > applied_revision
-
-        if plan.mode == "none":
-            if applied_revision > 0:
-                stale_ids = assignments.stale_manual_assignment_product_ids()
-                if stale_ids:
-                    assignments.refresh_current_revision_product_ids(stale_ids, commit=False)
-            return
-
-        # Ручные изменения применяем сразу в текущей ревизии, чтобы админка
-        # видела назначение без ожидания фоновой очереди. Остальные правила
-        # (ключевые слова, пол, включение фильтра) требуют прохода по каталогу.
-        if plan.mode == "partial" and plan.manual_only and applied_revision > 0:
-            affected_ids = set(plan.product_ids)
-            affected_ids.update(assignments.stale_manual_assignment_product_ids())
-            if affected_ids:
-                assignments.refresh_current_revision_product_ids(sorted(affected_ids), commit=False)
-
-        if rebuild_running:
-            assignments.request_full_rebuild()
-            return
-        if rebuild_pending:
-            if plan.manual_only:
-                # Пересчёт уже в очереди мог успеть прочитать старую таксономию.
-                # Новый target заставит его перечитать состояние после правки.
+        runtime_state = assignments.get_runtime_state(for_update=False)
+        applied_revision = int(getattr(runtime_state, "applied_revision", 0) or 0)
+        if applied_revision <= 0:
+            if plan.filter_slugs:
+                assignments.schedule_filter_slugs(plan.filter_slugs)
+            elif plan.manual_product_ids:
                 assignments.request_full_rebuild()
+            if plan.manual_product_ids and assignments.is_full_rebuild_running():
+                assignments.enqueue_product_ids_after_commit(plan.manual_product_ids)
             return
-        if plan.mode == "full" or applied_revision <= 0:
-            assignments.request_full_rebuild()
-            return
-        if plan.manual_only:
-            return
-        assignments.enqueue_all_active_product_ids_after_commit()
+
+        if plan.manual_product_ids:
+            assignments.refresh_current_revision_product_ids(plan.manual_product_ids, commit=False)
+            if assignments.is_full_rebuild_running():
+                # Текущая ревизия обновится сразу для админки, а после
+                # завершения полного пересчёта товар нужно обновить ещё раз.
+                assignments.enqueue_product_ids_after_commit(plan.manual_product_ids)
+        if plan.filter_slugs:
+            assignments.schedule_filter_slugs(plan.filter_slugs)
 
     def replace_state(self, payload: TaxonomyState, *, commit: bool = True) -> TaxonomyState:
         """Replace editable taxonomy state within the caller's transaction."""

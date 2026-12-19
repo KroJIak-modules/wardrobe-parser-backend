@@ -1,66 +1,38 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Literal
 
 from sqlalchemy.orm import Session
 
-from app.models import Filter, FilterAssignmentRuntimeState, FilterManualProduct, Product, ProductFilterAssignment
+from app.models import FilterAssignmentRuntimeState, ProductFilterAssignment
 from app.repositories.catalog_filter_assignments import CatalogFilterAssignmentRepository
-from app.repositories.catalog_products import CatalogProductRepository
+from app.repositories.catalog_products import (
+    CatalogProductRepository,
+    FilterAssignmentProductRow,
+)
 from app.repositories.catalog_taxonomy import CatalogTaxonomyRepository
+from app.services.catalog.filter_assignment_matcher import (
+    FilterAssignmentResult,
+    FilterKeywordSpec,
+    FilterSpec,
+    FilterSpecIndex,
+    ProductFilterInput,
+    filter_spec_matches_product,
+    resolve_filter_assignment,
+)
 from app.services.catalog.filter_assignment_queue import ProductFilterAssignmentQueue
-from app.services.settings.weight_rule_matcher import keyword_pattern, normalize_haystack, normalize_keyword
-from app.services.catalog.source_gender_policy import effective_gender_for_product
+from app.services.catalog.source_gender_policy import source_gender_overrides
+from app.services.settings.weight_rule_matcher import normalize_haystack
 
 
 LOGGER = logging.getLogger(__name__)
-
-
-class _KeywordSpec:
-    """Ключевое слово вместе с готовым шаблоном поиска.
-
-    Шаблон собирается один раз на правило, а не на каждый товар: иначе
-    регулярное выражение компилируется тысячи раз за проход по каталогу.
-    """
-
-    __slots__ = ("pattern", "text")
-
-    def __init__(self, keyword: str) -> None:
-        self.text = keyword
-        self.pattern = keyword_pattern(keyword)
-
-
-@dataclass
-class _FilterSpec:
-    id: int
-    slug: str
-    label: str
-    local_keywords: list[_KeywordSpec]
-    title_keywords: list[_KeywordSpec]
-    manual_product_ids: set[int]
-    restrict_by_gender: bool
-    allowed_genders: set[str] | None
-
-
-@dataclass(slots=True)
-class _AssignmentResult:
-    product_id: int
-    filter_slug: str
-    filter_label: str
-    manual_rank: int
-    match_score: int
-    title_tail_distance: int | None
-    matched_local_keywords: list[str]
-    matched_title_keywords: list[str]
+_ALLOWED_GENDERS = {"male", "female", "unisex"}
 
 
 class ProductFilterAssignmentService:
-    _LOCAL_KEYWORD_SCORE = 1
-    _TITLE_KEYWORD_SCORE = 2
-
     def __init__(self, db: Session) -> None:
         self.db = db
         self.assignments = CatalogFilterAssignmentRepository(db)
@@ -81,16 +53,25 @@ class ProductFilterAssignmentService:
         return max(0, min(100, (normalized_processed * 100) // normalized_total))
 
     @staticmethod
+    def _normalize_slugs(raw_slugs: object) -> list[str]:
+        if not isinstance(raw_slugs, list):
+            return []
+        return sorted({str(slug or "").strip() for slug in raw_slugs if str(slug or "").strip()})
+
+    @staticmethod
     def _serialize_rebuild_state(state: FilterAssignmentRuntimeState | None) -> dict:
         target_revision = int(getattr(state, "target_revision", 0) or 0)
         applied_revision = int(getattr(state, "applied_revision", 0) or 0)
         rebuild_total_products = int(getattr(state, "rebuild_total_products", 0) or 0)
         rebuild_processed_products = int(getattr(state, "rebuild_processed_products", 0) or 0)
         rebuild_started_at = getattr(state, "rebuild_started_at", None)
+        pending_slugs = ProductFilterAssignmentService._normalize_slugs(
+            getattr(state, "pending_filter_slugs", None)
+        )
         status: Literal["idle", "queued", "running"] = "idle"
         if rebuild_started_at is not None:
             status = "running"
-        elif target_revision > applied_revision:
+        elif target_revision > applied_revision or pending_slugs:
             status = "queued"
         return {
             "state": status,
@@ -108,26 +89,34 @@ class ProductFilterAssignmentService:
             "last_error": str(getattr(state, "last_error", "") or "").strip() or None,
         }
 
-    def get_runtime_state(self) -> FilterAssignmentRuntimeState:
-        return self.assignments.get_or_create_runtime_state()
+    def get_runtime_state(self, *, for_update: bool = False) -> FilterAssignmentRuntimeState:
+        return self.assignments.get_or_create_runtime_state(for_update=for_update)
 
     def get_rebuild_status(self) -> dict:
         state = self.assignments.get_runtime_state(for_update=False)
         return self._serialize_rebuild_state(state)
 
-    def request_full_rebuild(self) -> int:
-        state = self.assignments.get_or_create_runtime_state(for_update=True)
+    def is_full_rebuild_running(self) -> bool:
+        state = self.assignments.get_runtime_state(for_update=False)
+        return bool(getattr(state, "rebuild_started_at", None))
+
+    def _request_full_rebuild_on_state(self, state: FilterAssignmentRuntimeState) -> int:
         target_revision = int(state.target_revision or 0)
         applied_revision = int(state.applied_revision or 0)
-        if state.rebuild_started_at is None and target_revision <= applied_revision:
-            state.rebuild_total_products = self.products.count_active_products()
-            state.rebuild_processed_products = 0
-        next_revision = max(int(state.target_revision or 0), int(state.applied_revision or 0)) + 1
-        state.target_revision = next_revision
+        if state.rebuild_started_at is not None or target_revision > applied_revision:
+            return target_revision
+        state.rebuild_total_products = self.products.count_active_products()
+        state.rebuild_processed_products = 0
+        state.target_revision = max(target_revision, applied_revision) + 1
         state.rebuild_requested_at = self._utcnow()
         state.last_error = None
+        return int(state.target_revision)
+
+    def request_full_rebuild(self) -> int:
+        state = self.assignments.get_or_create_runtime_state(for_update=True)
+        target_revision = self._request_full_rebuild_on_state(state)
         self.db.flush()
-        return next_revision
+        return target_revision
 
     def request_full_rebuild_once(self) -> tuple[bool, dict]:
         state = self.assignments.get_or_create_runtime_state(for_update=True)
@@ -135,94 +124,34 @@ class ProductFilterAssignmentService:
         applied_revision = int(state.applied_revision or 0)
         if state.rebuild_started_at is not None or target_revision > applied_revision:
             return False, self._serialize_rebuild_state(state)
-        self.request_full_rebuild()
+        self._request_full_rebuild_on_state(state)
+        self.db.flush()
         return True, self._serialize_rebuild_state(state)
 
     def enqueue_product_ids_after_commit(self, product_ids: set[int] | list[int] | tuple[int, ...]) -> None:
         self.queue.enqueue_product_ids_after_commit(self.db, product_ids)
 
-    @staticmethod
-    def _normalize_text_list(value: object) -> list[str]:
-        if not isinstance(value, list):
-            return []
-        result: list[str] = []
-        seen: set[str] = set()
-        for raw_item in value:
-            item = str(raw_item or "").strip()
-            if not item or item in seen:
-                continue
-            seen.add(item)
-            result.append(item)
-        return result
+    def schedule_filter_slugs(self, filter_slugs: Iterable[str]) -> None:
+        normalized = sorted({str(slug or "").strip() for slug in filter_slugs if str(slug or "").strip()})
+        if not normalized:
+            return
+        state = self.assignments.get_or_create_runtime_state(for_update=True)
+        existing = self._normalize_slugs(state.pending_filter_slugs)
+        merged = sorted(set(existing) | set(normalized))
+        if merged != existing:
+            state.pending_filter_slugs = merged
+            state.rebuild_requested_at = self._utcnow()
+            state.last_error = None
+        applied_revision = int(state.applied_revision or 0)
+        if applied_revision <= 0:
+            self._request_full_rebuild_on_state(state)
+        self.db.flush()
 
-    @staticmethod
-    def _normalized_listing_texts(product: Product) -> tuple[list[str], list[str]]:
-        title_texts: list[str] = []
-        category_and_tag_texts: list[str] = []
-        for membership in product.memberships:
-            listing = membership.listing
-            if listing is None:
-                continue
-            title = normalize_haystack(str(listing.source_title or ""))
-            if title:
-                title_texts.append(title)
-            category = normalize_haystack(str(listing.source_category_raw or ""))
-            if category:
-                category_and_tag_texts.append(category)
-            for tag in ProductFilterAssignmentService._normalize_text_list(getattr(listing, "source_tags", None)):
-                normalized_tag = normalize_haystack(str(tag))
-                if normalized_tag:
-                    category_and_tag_texts.append(normalized_tag)
-        return title_texts, category_and_tag_texts
-
-    @staticmethod
-    def _keyword_matches_any(*, keyword: _KeywordSpec, texts: list[str]) -> bool:
-        for text in texts:
-            if str(text or "").strip() and keyword.pattern.search(str(text)):
-                return True
-        return False
-
-    @staticmethod
-    def _keyword_tail_distance(*, keyword: _KeywordSpec, texts: list[str]) -> int | None:
-        best_distance: int | None = None
-        for text in texts:
-            normalized_text = str(text or "").strip()
-            if not normalized_text:
-                continue
-            for match in keyword.pattern.finditer(normalized_text):
-                distance = len(normalized_text) - int(match.end())
-                if best_distance is None or distance < best_distance:
-                    best_distance = distance
-        return best_distance
-
-    @classmethod
-    def _best_title_tail_distance(cls, *, matched_keywords: list[_KeywordSpec], texts: list[str]) -> int | None:
-        best_distance: int | None = None
-        for keyword in matched_keywords:
-            distance = cls._keyword_tail_distance(keyword=keyword, texts=texts)
-            if distance is None:
-                continue
-            if best_distance is None or distance < best_distance:
-                best_distance = distance
-        return best_distance
-
-    @staticmethod
-    def _normalized_product_gender(product: Product) -> str:
-        normalized = effective_gender_for_product(product)
-        if normalized in {"male", "female", "unisex"}:
-            return normalized
-        return "unisex"
-
-    def _filter_allowed_genders_by_slug(self) -> dict[str, set[str]]:
-        filters_by_id = {
-            int(entity.id): entity
-            for entity in self.taxonomy.list_filters()
-        }
+    def _filter_allowed_genders_by_slug(self, filters: list | None = None) -> dict[str, set[str]]:
+        filter_entities = filters if filters is not None else self.taxonomy.list_filters()
+        filters_by_id = {int(entity.id): entity for entity in filter_entities}
         nodes = self.taxonomy.list_filter_nodes()
-        node_by_filter_id = {
-            int(node.filter_id): node
-            for node in nodes
-        }
+        node_by_filter_id = {int(node.filter_id): node for node in nodes}
         children_by_parent: dict[int | None, list] = {}
         for node in nodes:
             parent_id = int(node.parent_node_id) if node.parent_node_id is not None else None
@@ -279,43 +208,52 @@ class ProductFilterAssignmentService:
                     for hidden in attachment.hidden_nodes
                     if int(hidden.filter_node_id or 0) > 0
                 }
-                for slug in collect_visible_leaf_slugs(root_filter_id=filter_id, hidden_node_ids=hidden_node_ids):
+                for slug in collect_visible_leaf_slugs(
+                    root_filter_id=filter_id,
+                    hidden_node_ids=hidden_node_ids,
+                ):
                     allowed_genders_by_slug.setdefault(slug, set()).update(allowed_genders)
         return allowed_genders_by_slug
 
-    def _enabled_filter_specs(self) -> list[_FilterSpec]:
-        specs: list[_FilterSpec] = []
-        allowed_genders_by_slug = self._filter_allowed_genders_by_slug()
-        for entity in self.taxonomy.list_filters():
+    def _enabled_filter_specs(self) -> list[FilterSpec]:
+        filter_entities = self.taxonomy.list_filters()
+        allowed_genders_by_slug = self._filter_allowed_genders_by_slug(filter_entities)
+        specs: list[FilterSpec] = []
+        for entity in filter_entities:
             slug = str(entity.slug or "").strip()
             if not slug or not bool(entity.is_enabled):
                 continue
+            local_keywords = tuple(
+                keyword
+                for row in entity.local_category_keywords
+                if (keyword := FilterKeywordSpec.from_raw(row.keyword)) is not None
+            )
+            title_keywords = tuple(
+                keyword
+                for row in entity.title_keywords
+                if (keyword := FilterKeywordSpec.from_raw(row.keyword)) is not None
+            )
+            manual_product_ids = frozenset(
+                int(link.product_id)
+                for link in entity.manual_products
+                if int(link.product_id or 0) > 0
+            )
+            # Пустой фильтр не может ничего сопоставить, поэтому не участвует
+            # в проходе по каталогу. Ручные товары — единственное его правило.
+            if not local_keywords and not title_keywords and not manual_product_ids:
+                continue
             label = str(entity.display_title or entity.title or "").strip()
             specs.append(
-                _FilterSpec(
+                FilterSpec(
                     id=int(entity.id),
                     slug=slug,
                     label=label or slug,
-                    local_keywords=[
-                        _KeywordSpec(normalized)
-                        for normalized in (
-                            normalize_keyword(str(row.keyword or "").strip())
-                            for row in entity.local_category_keywords
-                        )
-                        if normalized
-                    ],
-                    title_keywords=[
-                        _KeywordSpec(normalized)
-                        for normalized in (
-                            normalize_keyword(str(row.keyword or "").strip())
-                            for row in entity.title_keywords
-                        )
-                        if normalized
-                    ],
-                    manual_product_ids={int(link.product_id) for link in entity.manual_products},
+                    local_keywords=local_keywords,
+                    title_keywords=title_keywords,
+                    manual_product_ids=manual_product_ids,
                     restrict_by_gender=bool(getattr(entity, "restrict_by_gender", True)),
                     allowed_genders=(
-                        set(allowed_genders_by_slug.get(slug, set()))
+                        frozenset(allowed_genders_by_slug.get(slug, set()))
                         if slug in allowed_genders_by_slug
                         else None
                     ),
@@ -323,101 +261,66 @@ class ProductFilterAssignmentService:
             )
         return specs
 
-    def _resolve_assignment(self, *, product: Product, filter_specs: list[_FilterSpec]) -> _AssignmentResult | None:
-        title_texts, category_and_tag_texts = self._normalized_listing_texts(product)
-        product_gender = self._normalized_product_gender(product)
-        best: _AssignmentResult | None = None
-        best_filter_id = 0
-        for spec in filter_specs:
-            manual_rank = 1 if int(product.id) in spec.manual_product_ids else 0
-            # Ручное закрепление товара в разделе сильнее ограничения по полу:
-            # администратор явно выбрал этот раздел для товара.
-            if (
-                manual_rank == 0
-                and spec.restrict_by_gender
-                and spec.allowed_genders is not None
-                and product_gender not in spec.allowed_genders
-            ):
+    @staticmethod
+    def _dedupe_texts(values: Iterable[str]) -> tuple[str, ...]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            if not value or value in seen:
                 continue
-            matched_local_keywords = [
-                keyword
-                for keyword in spec.local_keywords
-                if self._keyword_matches_any(keyword=keyword, texts=category_and_tag_texts)
-            ]
-            matched_title_keywords = [
-                keyword
-                for keyword in spec.title_keywords
-                if self._keyword_matches_any(keyword=keyword, texts=title_texts)
-            ]
-            match_score = (
-                len(matched_local_keywords) * self._LOCAL_KEYWORD_SCORE
-                + len(matched_title_keywords) * self._TITLE_KEYWORD_SCORE
-            )
-            if manual_rank == 0 and match_score == 0:
-                continue
-            title_tail_distance = self._best_title_tail_distance(
-                matched_keywords=matched_title_keywords,
-                texts=title_texts,
-            )
-            candidate = _AssignmentResult(
-                product_id=int(product.id),
-                filter_slug=spec.slug,
-                filter_label=spec.label,
-                manual_rank=manual_rank,
-                match_score=match_score,
-                title_tail_distance=title_tail_distance,
-                matched_local_keywords=[keyword.text for keyword in matched_local_keywords],
-                matched_title_keywords=[keyword.text for keyword in matched_title_keywords],
-            )
-            if best is None:
-                best = candidate
-                best_filter_id = int(spec.id)
-                continue
-            if manual_rank > best.manual_rank:
-                best = candidate
-                best_filter_id = int(spec.id)
-                continue
-            if manual_rank == best.manual_rank and match_score > best.match_score:
-                best = candidate
-                best_filter_id = int(spec.id)
-                continue
-            if (
-                manual_rank == best.manual_rank
-                and match_score == best.match_score
-                and candidate.title_tail_distance is not None
-                and best.title_tail_distance is not None
-                and candidate.title_tail_distance < best.title_tail_distance
-            ):
-                best = candidate
-                best_filter_id = int(spec.id)
-                continue
-            if manual_rank == best.manual_rank and match_score == best.match_score and spec.id < best_filter_id:
-                best = candidate
-                best_filter_id = int(spec.id)
-        return best
+            seen.add(value)
+            result.append(value)
+        return tuple(result)
 
-    def _replace_revision_assignments_for_product_ids(
-        self,
+    @classmethod
+    def _build_product_input(cls, row: FilterAssignmentProductRow) -> ProductFilterInput:
+        title_texts: list[str] = []
+        local_texts: list[str] = []
+        for listing in row.listings:
+            title = normalize_haystack(str(listing.source_title or ""))
+            if title:
+                title_texts.append(title)
+            category = normalize_haystack(str(listing.source_category_raw or ""))
+            if category:
+                local_texts.append(category)
+            raw_tags = listing.source_tags if isinstance(listing.source_tags, list) else []
+            for tag in raw_tags:
+                normalized_tag = normalize_haystack(str(tag or ""))
+                if normalized_tag:
+                    local_texts.append(normalized_tag)
+        deduped_titles = cls._dedupe_texts(title_texts)
+        deduped_locals = cls._dedupe_texts(local_texts)
+        source_key = row.primary_source_key
+        if source_key is None:
+            source_key = next((listing.source_key for listing in row.listings if listing.source_key), None)
+        gender = source_gender_overrides().get(str(source_key or "").strip().lower(), row.gender or "unisex")
+        if gender not in _ALLOWED_GENDERS:
+            gender = "unisex"
+        return ProductFilterInput(
+            product_id=int(row.product_id),
+            gender=gender,
+            title_texts=deduped_titles,
+            local_texts=deduped_locals,
+            title_search_text=" | ".join(deduped_titles),
+            local_search_text=" | ".join(deduped_locals),
+        )
+
+    def _load_product_inputs(self, product_ids: Iterable[int]) -> list[ProductFilterInput]:
+        rows = self.products.list_filter_assignment_product_rows_by_ids(product_ids)
+        return [self._build_product_input(row) for row in rows]
+
+    @staticmethod
+    def _build_assignment_rows(
         *,
+        inputs: list[ProductFilterInput],
+        index: FilterSpecIndex,
         revision: int,
-        product_ids: list[int],
-        filter_specs: list[_FilterSpec] | None = None,
-    ) -> int:
-        normalized_ids = sorted({int(product_id) for product_id in product_ids if int(product_id) > 0})
-        self.assignments.delete_revision_for_product_ids(revision=int(revision), product_ids=normalized_ids)
-        if not normalized_ids:
-            self.db.flush()
-            return 0
-
-        resolved_filter_specs = filter_specs if filter_specs is not None else self._enabled_filter_specs()
-        if not resolved_filter_specs:
-            self.db.flush()
-            return 0
-
-        products = self.products.list_products_for_filter_assignment_by_ids(normalized_ids)
+    ) -> tuple[list[dict], dict[int, str | None]]:
         rows: list[dict] = []
-        for product in products:
-            assignment = self._resolve_assignment(product=product, filter_specs=resolved_filter_specs)
+        slug_by_product_id: dict[int, str | None] = {}
+        for product in inputs:
+            assignment: FilterAssignmentResult | None = resolve_filter_assignment(product, index)
+            slug_by_product_id[int(product.product_id)] = assignment.filter_slug if assignment else None
             if assignment is None:
                 continue
             rows.append(
@@ -432,85 +335,91 @@ class ProductFilterAssignmentService:
                     "matched_title_keywords": list(assignment.matched_title_keywords),
                 }
             )
-        if rows:
-            self.db.bulk_insert_mappings(ProductFilterAssignment, rows)
+        return rows, slug_by_product_id
+
+    def _write_assignments_for_product_ids(
+        self,
+        *,
+        revision: int,
+        product_ids: Iterable[int],
+        specs: list[FilterSpec],
+        index: FilterSpecIndex,
+        inputs: list[ProductFilterInput] | None = None,
+        delete_existing: bool = True,
+    ) -> tuple[int, dict[int, str | None]]:
+        normalized_ids = sorted({int(product_id) for product_id in product_ids if int(product_id) > 0})
+        if delete_existing:
+            self.assignments.delete_revision_for_product_ids(
+                revision=int(revision),
+                product_ids=normalized_ids,
+            )
+        if not normalized_ids:
+            self.db.flush()
+            return 0, {}
+        resolved_inputs = inputs if inputs is not None else self._load_product_inputs(normalized_ids)
+        rows, slug_by_product_id = self._build_assignment_rows(
+            inputs=resolved_inputs,
+            index=index,
+            revision=revision,
+        )
+        self.assignments.insert_assignments(rows)
         self.db.flush()
-        return len(rows)
+        return len(rows), slug_by_product_id
 
-    def enqueue_all_active_product_ids_after_commit(self, *, batch_size: int = 5000) -> int:
-        collected_ids: list[int] = []
-        safe_batch_size = max(1, int(batch_size))
-        last_product_id = 0
-        while True:
-            product_ids = self.products.list_active_product_ids_after(
-                last_product_id=last_product_id,
-                limit=safe_batch_size,
-            )
-            if not product_ids:
-                break
-            collected_ids.extend(product_ids)
-            last_product_id = int(product_ids[-1])
-        if collected_ids:
-            self.enqueue_product_ids_after_commit(collected_ids)
-        return len(collected_ids)
-
-    def stale_manual_assignment_product_ids(self) -> list[int]:
-        state = self.assignments.get_runtime_state(for_update=False)
-        revision = int(getattr(state, "applied_revision", 0) or 0)
-        if revision <= 0:
-            return []
-        manual_rows = (
-            self.db.query(FilterManualProduct.product_id, Filter.slug)
-            .join(Filter, Filter.id == FilterManualProduct.filter_id)
-            .join(Product, Product.id == FilterManualProduct.product_id)
-            .filter(Filter.is_enabled.is_(True))
-            .filter(Product.lifecycle_status == "active")
-            .all()
+    def _replace_revision_assignments_for_product_ids(
+        self,
+        *,
+        revision: int,
+        product_ids: list[int],
+        filter_specs: list[FilterSpec] | None = None,
+    ) -> int:
+        specs = filter_specs if filter_specs is not None else self._enabled_filter_specs()
+        index = FilterSpecIndex.from_specs(specs)
+        applied, _ = self._write_assignments_for_product_ids(
+            revision=int(revision),
+            product_ids=product_ids,
+            specs=specs,
+            index=index,
+            delete_existing=True,
         )
-        manual_slugs_by_product: dict[int, set[str]] = {}
-        for product_id, slug in manual_rows:
-            normalized_slug = str(slug or "").strip()
-            if int(product_id or 0) <= 0 or not normalized_slug:
-                continue
-            manual_slugs_by_product.setdefault(int(product_id), set()).add(normalized_slug)
+        return applied
 
-        stale_ids: set[int] = set()
-        if manual_slugs_by_product:
-            assignment_rows = (
-                self.db.query(
-                    ProductFilterAssignment.product_id,
-                    ProductFilterAssignment.filter_slug,
-                    ProductFilterAssignment.manual_rank,
-                )
-                .filter(ProductFilterAssignment.revision == revision)
-                .filter(ProductFilterAssignment.product_id.in_(list(manual_slugs_by_product)))
-                .all()
-            )
-            assignments_by_product = {
-                int(product_id): (str(slug or "").strip(), int(manual_rank or 0))
-                for product_id, slug, manual_rank in assignment_rows
-            }
-            for product_id, manual_slugs in manual_slugs_by_product.items():
-                assignment = assignments_by_product.get(product_id)
-                if (
-                    assignment is None
-                    or assignment[1] != 1
-                    or assignment[0] not in manual_slugs
-                ):
-                    stale_ids.add(product_id)
-
-        rank_one_rows = (
-            self.db.query(ProductFilterAssignment.product_id, ProductFilterAssignment.filter_slug)
-            .filter(ProductFilterAssignment.revision == revision)
-            .filter(ProductFilterAssignment.manual_rank == 1)
-            .all()
+    def _apply_inputs_to_applied_revision(
+        self,
+        *,
+        revision: int,
+        product_ids: list[int],
+        inputs: list[ProductFilterInput],
+        specs: list[FilterSpec],
+        index: FilterSpecIndex,
+    ) -> set[int]:
+        if not product_ids:
+            return set()
+        old_slugs = self.assignments.get_filter_slugs_by_product_ids(
+            revision=int(revision),
+            product_ids=product_ids,
         )
-        for product_id, slug in rank_one_rows:
-            normalized_product_id = int(product_id or 0)
-            normalized_slug = str(slug or "").strip()
-            if normalized_slug not in manual_slugs_by_product.get(normalized_product_id, set()):
-                stale_ids.add(normalized_product_id)
-        return sorted(product_id for product_id in stale_ids if product_id > 0)
+        _, new_slugs = self._write_assignments_for_product_ids(
+            revision=int(revision),
+            product_ids=product_ids,
+            specs=specs,
+            index=index,
+            inputs=inputs,
+            delete_existing=True,
+        )
+        return {
+            int(product.product_id)
+            for product in inputs
+            if old_slugs.get(int(product.product_id)) != new_slugs.get(int(product.product_id))
+        }
+
+    def _enqueue_weight_recalc_for_product_ids(self, product_ids: Iterable[int]) -> None:
+        normalized = sorted({int(product_id) for product_id in product_ids if int(product_id) > 0})
+        if not normalized:
+            return
+        from app.services.settings.weight_rule_service import WeightRuleService
+
+        WeightRuleService(self.db).enqueue_product_ids(normalized)
 
     def refresh_current_revision_product_ids(
         self,
@@ -524,28 +433,177 @@ class ProductFilterAssignmentService:
         if current_revision <= 0:
             self.db.flush()
             return 0
-        applied = self._replace_revision_assignments_for_product_ids(
+        specs = self._enabled_filter_specs()
+        index = FilterSpecIndex.from_specs(specs)
+        applied, _ = self._write_assignments_for_product_ids(
             revision=current_revision,
             product_ids=normalized_ids,
+            specs=specs,
+            index=index,
+            delete_existing=True,
         )
         if commit:
             self.db.commit()
-            if normalized_ids:
-                from app.services.settings.weight_rule_service import WeightRuleService
-
-                WeightRuleService(self.db).enqueue_product_ids(normalized_ids)
+            self._enqueue_weight_recalc_for_product_ids(normalized_ids)
             return applied
         self.db.flush()
         if normalized_ids:
             from app.core.session_hooks import register_after_commit
 
-            def _enqueue_weight_recalc() -> None:
-                from app.services.settings.weight_rule_service import WeightRuleService
-
-                WeightRuleService(self.db).enqueue_product_ids(normalized_ids)
-
-            register_after_commit(self.db, _enqueue_weight_recalc)
+            register_after_commit(
+                self.db,
+                lambda ids=tuple(normalized_ids): self._enqueue_weight_recalc_for_product_ids(ids),
+            )
         return applied
+
+    def _finish_incremental_filter_recalculation(
+        self,
+        *,
+        total_products: int,
+        processed_products: int,
+        changed_weight_ids: set[int],
+    ) -> None:
+        state = self.assignments.get_or_create_runtime_state(for_update=True)
+        state.rebuild_started_at = None
+        state.rebuild_completed_at = self._utcnow()
+        state.rebuild_total_products = max(0, int(total_products))
+        state.rebuild_processed_products = max(0, int(processed_products))
+        state.last_error = None
+        self.db.commit()
+        self._enqueue_weight_recalc_for_product_ids(changed_weight_ids)
+
+    def process_pending_filter_changes(self, *, batch_size: int) -> int:
+        state = self.assignments.get_or_create_runtime_state(for_update=True)
+        target_revision = int(state.target_revision or 0)
+        applied_revision = int(state.applied_revision or 0)
+        if state.rebuild_started_at is not None or target_revision > applied_revision:
+            self.db.rollback()
+            return 0
+        dirty_slugs = self._normalize_slugs(state.pending_filter_slugs)
+        if not dirty_slugs:
+            self.db.rollback()
+            return 0
+        if applied_revision <= 0:
+            state.pending_filter_slugs = []
+            self._request_full_rebuild_on_state(state)
+            self.db.commit()
+            return 0
+
+        state.pending_filter_slugs = []
+        state.rebuild_started_at = self._utcnow()
+        state.rebuild_total_products = self.products.count_active_products()
+        state.rebuild_processed_products = 0
+        state.last_error = None
+        self.db.commit()
+
+        safe_batch_size = max(1, int(batch_size))
+        changed_weight_ids: set[int] = set()
+        processed_products = 0
+        try:
+            specs = self._enabled_filter_specs()
+            index = FilterSpecIndex.from_specs(specs)
+            specs_by_slug = {spec.slug: spec for spec in specs}
+            dirty_specs = tuple(specs_by_slug[slug] for slug in dirty_slugs if slug in specs_by_slug)
+            dirty_keyword_specs = tuple(spec for spec in dirty_specs if spec.has_keywords)
+            current_assigned_ids = set(
+                self.assignments.list_product_ids_by_filter_slugs(
+                    revision=applied_revision,
+                    filter_slugs=dirty_slugs,
+                )
+            )
+            manual_ids = {
+                int(product_id)
+                for spec in dirty_specs
+                for product_id in spec.manual_product_ids
+            }
+
+            if not dirty_keyword_specs:
+                # Удалённый, выключенный или ручной фильтр не требует прохода
+                # по всему каталогу: меняются только его текущие/ручные товары.
+                affected_ids = sorted(current_assigned_ids | manual_ids)
+                total_products = len(affected_ids)
+                state = self.assignments.get_or_create_runtime_state(for_update=True)
+                state.rebuild_total_products = total_products
+                state.rebuild_processed_products = 0
+                self.db.commit()
+                for start in range(0, total_products, safe_batch_size):
+                    batch_ids = affected_ids[start:start + safe_batch_size]
+                    inputs = self._load_product_inputs(batch_ids)
+                    changed_weight_ids.update(
+                        self._apply_inputs_to_applied_revision(
+                            revision=applied_revision,
+                            product_ids=batch_ids,
+                            inputs=inputs,
+                            specs=specs,
+                            index=index,
+                        )
+                    )
+                    processed_products += len(batch_ids)
+                    state = self.assignments.get_or_create_runtime_state(for_update=True)
+                    state.rebuild_processed_products = min(total_products, processed_products)
+                    self.db.commit()
+                self._finish_incremental_filter_recalculation(
+                    total_products=total_products,
+                    processed_products=processed_products,
+                    changed_weight_ids=changed_weight_ids,
+                )
+                return processed_products
+
+            total_products = max(0, int(state.rebuild_total_products or 0))
+            last_product_id = 0
+            while True:
+                product_ids = self.products.list_active_product_ids_after(
+                    last_product_id=last_product_id,
+                    limit=safe_batch_size,
+                )
+                if not product_ids:
+                    break
+                inputs = self._load_product_inputs(product_ids)
+                affected_inputs = [
+                    product
+                    for product in inputs
+                    if (
+                        product.product_id in current_assigned_ids
+                        or product.product_id in manual_ids
+                        or any(
+                            filter_spec_matches_product(product, spec)
+                            for spec in dirty_keyword_specs
+                        )
+                    )
+                ]
+                if affected_inputs:
+                    changed_weight_ids.update(
+                        self._apply_inputs_to_applied_revision(
+                            revision=applied_revision,
+                            product_ids=[int(product.product_id) for product in affected_inputs],
+                            inputs=affected_inputs,
+                            specs=specs,
+                            index=index,
+                        )
+                    )
+                processed_products += len(product_ids)
+                last_product_id = int(product_ids[-1])
+                state = self.assignments.get_or_create_runtime_state(for_update=True)
+                state.rebuild_processed_products = min(max(0, total_products), processed_products)
+                self.db.commit()
+
+            self._finish_incremental_filter_recalculation(
+                total_products=total_products,
+                processed_products=processed_products,
+                changed_weight_ids=changed_weight_ids,
+            )
+            return processed_products
+        except Exception as exc:
+            LOGGER.exception("Filter assignment incremental recalculation failed: %s", exc)
+            self.db.rollback()
+            state = self.assignments.get_or_create_runtime_state(for_update=True)
+            state.rebuild_started_at = None
+            state.rebuild_processed_products = 0
+            state.last_error = str(exc)[:2048]
+            existing_slugs = self._normalize_slugs(state.pending_filter_slugs)
+            state.pending_filter_slugs = sorted(set(existing_slugs) | set(dirty_slugs))
+            self.db.commit()
+            raise
 
     def rebuild_pending_revision(self, *, batch_size: int) -> int:
         state = self.assignments.get_or_create_runtime_state(for_update=True)
@@ -558,24 +616,25 @@ class ProductFilterAssignmentService:
             self.db.rollback()
             return 0
 
+        pending_before_rebuild = self._normalize_slugs(state.pending_filter_slugs)
         state.rebuild_started_at = self._utcnow()
+        if int(state.rebuild_total_products or 0) <= 0:
+            state.rebuild_total_products = self.products.count_active_products()
+        state.rebuild_processed_products = 0
+        state.pending_filter_slugs = []
         state.last_error = None
         self.db.commit()
 
+        safe_batch_size = max(1, int(batch_size))
+        changed_weight_ids: set[int] = set()
+        processed_products = 0
         try:
             self.assignments.delete_revision(target_revision)
             self.db.commit()
 
-            state = self.assignments.get_or_create_runtime_state(for_update=True)
-            if int(state.rebuild_total_products or 0) <= 0:
-                state.rebuild_total_products = self.products.count_active_products()
-            state.rebuild_processed_products = 0
-            self.db.commit()
-
-            filter_specs = self._enabled_filter_specs()
+            specs = self._enabled_filter_specs()
+            index = FilterSpecIndex.from_specs(specs)
             last_product_id = 0
-            safe_batch_size = max(1, int(batch_size))
-            processed_products = 0
             while True:
                 product_ids = self.products.list_active_product_ids_after(
                     last_product_id=last_product_id,
@@ -583,41 +642,49 @@ class ProductFilterAssignmentService:
                 )
                 if not product_ids:
                     break
-                self._replace_revision_assignments_for_product_ids(
-                    revision=target_revision,
-                    product_ids=product_ids,
-                    filter_specs=filter_specs,
+                inputs = self._load_product_inputs(product_ids)
+                old_slugs = (
+                    self.assignments.get_filter_slugs_by_product_ids(
+                        revision=applied_revision,
+                        product_ids=product_ids,
+                    )
+                    if applied_revision > 0
+                    else {}
                 )
+                rows, new_slugs = self._build_assignment_rows(
+                    inputs=inputs,
+                    index=index,
+                    revision=target_revision,
+                )
+                self.assignments.insert_assignments(rows)
+                for product in inputs:
+                    product_id = int(product.product_id)
+                    if old_slugs.get(product_id) != new_slugs.get(product_id):
+                        changed_weight_ids.add(product_id)
                 processed_products += len(product_ids)
+                last_product_id = int(product_ids[-1])
                 state = self.assignments.get_or_create_runtime_state(for_update=True)
                 state.rebuild_processed_products = min(
                     max(0, int(state.rebuild_total_products or 0)),
                     processed_products,
                 )
                 self.db.commit()
-                last_product_id = int(product_ids[-1])
 
             state = self.assignments.get_or_create_runtime_state(for_update=True)
             if int(state.target_revision or 0) != target_revision:
                 self.assignments.delete_revision(target_revision)
                 state.rebuild_started_at = None
-                state.rebuild_total_products = self.products.count_active_products()
                 state.rebuild_processed_products = 0
                 self.db.commit()
                 return 0
             state.applied_revision = target_revision
-            state.rebuild_processed_products = max(
-                0,
-                int(state.rebuild_total_products or 0),
-            )
+            state.rebuild_processed_products = max(0, int(state.rebuild_total_products or 0))
             state.rebuild_completed_at = self._utcnow()
             state.rebuild_started_at = None
             state.last_error = None
             self.assignments.delete_other_revisions(keep_revision=target_revision)
             self.db.commit()
-            from app.services.settings.weight_rule_service import WeightRuleService
-
-            WeightRuleService(self.db).enqueue_all_active_products()
+            self._enqueue_weight_recalc_for_product_ids(changed_weight_ids)
             return target_revision
         except Exception as exc:
             LOGGER.exception("Filter assignment rebuild failed: %s", exc)
@@ -626,10 +693,7 @@ class ProductFilterAssignmentService:
             state.rebuild_started_at = None
             state.rebuild_processed_products = 0
             state.last_error = str(exc)[:2048]
+            existing_slugs = self._normalize_slugs(state.pending_filter_slugs)
+            state.pending_filter_slugs = sorted(set(existing_slugs) | set(pending_before_rebuild))
             self.db.commit()
             raise
-
-    def sync_all_now(self) -> int:
-        revision = self.request_full_rebuild()
-        self.db.commit()
-        return self.rebuild_pending_revision(batch_size=5000) or revision

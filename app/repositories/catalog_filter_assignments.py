@@ -50,6 +50,29 @@ class CatalogFilterAssignmentRepository:
             .delete(synchronize_session=False)
         )
 
+    def insert_assignments(self, rows: list[dict]) -> None:
+        if rows:
+            self.session.bulk_insert_mappings(ProductFilterAssignment, rows)
+
+    def get_filter_slugs_by_product_ids(self, *, revision: int, product_ids: list[int]) -> dict[int, str]:
+        normalized_ids = sorted({int(product_id) for product_id in product_ids if int(product_id) > 0})
+        if revision <= 0 or not normalized_ids:
+            return {}
+        rows = (
+            self.session.query(
+                ProductFilterAssignment.product_id,
+                ProductFilterAssignment.filter_slug,
+            )
+            .filter(ProductFilterAssignment.revision == int(revision))
+            .filter(ProductFilterAssignment.product_id.in_(normalized_ids))
+            .all()
+        )
+        return {
+            int(product_id): str(filter_slug)
+            for product_id, filter_slug in rows
+            if str(filter_slug or "").strip()
+        }
+
     def list_product_ids_by_filter_slugs(self, *, revision: int, filter_slugs: list[str]) -> list[int]:
         normalized = sorted({str(slug or "").strip() for slug in filter_slugs if str(slug or "").strip()})
         if not normalized:

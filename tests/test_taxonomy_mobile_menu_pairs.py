@@ -429,7 +429,7 @@ def test_taxonomy_restrict_by_gender_toggle_uses_partial_refresh_instead_of_full
     original_state = _clone_state(taxonomy.get_state())
     suffix = uuid4().hex[:8]
     rebuild_calls: list[str] = []
-    enqueue_all_calls: list[int] = []
+    scheduled_slugs: list[tuple[str, ...]] = []
     try:
         taxonomy.replace_state(
             TaxonomyState(
@@ -485,8 +485,8 @@ def test_taxonomy_restrict_by_gender_toggle_uses_partial_refresh_instead_of_full
         )
         monkeypatch.setattr(
             ProductFilterAssignmentService,
-            "enqueue_all_active_product_ids_after_commit",
-            lambda self, batch_size=5000: enqueue_all_calls.append(int(batch_size)) or 2,
+            "schedule_filter_slugs",
+            lambda self, slugs: scheduled_slugs.append(tuple(sorted(slugs))) or 2,
         )
 
         editor_state = editor.list_taxonomy_editor_state()
@@ -497,7 +497,7 @@ def test_taxonomy_restrict_by_gender_toggle_uses_partial_refresh_instead_of_full
         editor.save_taxonomy_editor_state(editor_state)
 
         assert rebuild_calls == []
-        assert enqueue_all_calls == [5000]
+        assert scheduled_slugs == [(f"dresses-leaf-{suffix}",)]
     finally:
         taxonomy.replace_state(original_state)
         db.close()

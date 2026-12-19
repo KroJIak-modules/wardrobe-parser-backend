@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 from sqlalchemy import String, and_, case, cast, delete as sa_delete, distinct, func, literal, or_, update as sa_update
 from sqlalchemy.orm import Session, joinedload, load_only, selectinload
@@ -19,6 +20,23 @@ from app.models import (
     WeightRule,
 )
 from app.models.catalog_support import Designer
+
+
+@dataclass(slots=True)
+class FilterAssignmentListingRow:
+    listing_id: int
+    source_title: str
+    source_category_raw: str | None
+    source_tags: object
+    source_key: str | None
+
+
+@dataclass(slots=True)
+class FilterAssignmentProductRow:
+    product_id: int
+    gender: str
+    primary_source_key: str | None
+    listings: list[FilterAssignmentListingRow]
 
 
 class CatalogProductRepository:
@@ -413,37 +431,70 @@ class CatalogProductRepository:
             )
         ]
 
-    def list_products_for_filter_assignment_by_ids(self, product_ids: Iterable[int]) -> list[Product]:
+    def list_filter_assignment_product_rows_by_ids(
+        self,
+        product_ids: Iterable[int],
+    ) -> list[FilterAssignmentProductRow]:
+        """Load only the fields needed to match products to filters.
+
+        Full ORM hydration of products, memberships and listings is the main
+        cost of a catalog-wide filter pass, so this projection deliberately
+        reads two narrow row sets and groups them in Python.
+        """
         normalized_ids = sorted({int(product_id) for product_id in product_ids if int(product_id) > 0})
         if not normalized_ids:
             return []
-        return (
-            self.session.query(Product)
-            .options(
-                # gender нужен для подбора раздела, primary_listing — для пола источника.
-                # Без них каждая строка порождает отдельный запрос на товар.
-                load_only(Product.id, Product.lifecycle_status, Product.dedup_status, Product.gender),
-                joinedload(Product.primary_listing)
-                .joinedload(ProductListing.source)
-                .load_only(Source.id, Source.key),
-                selectinload(Product.memberships)
-                .selectinload(ProductListingMember.listing)
-                .load_only(
-                    ProductListing.id,
-                    ProductListing.source_title,
-                    ProductListing.source_category_raw,
-                    ProductListing.source_tags,
-                ),
-                selectinload(Product.memberships)
-                .selectinload(ProductListingMember.listing)
-                .selectinload(ProductListing.source)
-                .load_only(Source.id, Source.key),
+
+        product_rows = (
+            self.session.query(
+                Product.id,
+                Product.gender,
+                Source.key.label("primary_source_key"),
             )
+            .outerjoin(ProductListing, ProductListing.id == Product.primary_listing_id)
+            .outerjoin(Source, Source.id == ProductListing.source_id)
             .filter(Product.id.in_(normalized_ids))
             .filter(Product.lifecycle_status == "active")
             .order_by(Product.id.asc())
             .all()
         )
+        listing_rows = (
+            self.session.query(
+                ProductListingMember.product_id,
+                ProductListing.id,
+                ProductListing.source_title,
+                ProductListing.source_category_raw,
+                ProductListing.source_tags,
+                Source.key,
+            )
+            .join(ProductListing, ProductListing.id == ProductListingMember.listing_id)
+            .outerjoin(Source, Source.id == ProductListing.source_id)
+            .filter(ProductListingMember.product_id.in_(normalized_ids))
+            .order_by(ProductListingMember.product_id.asc(), ProductListingMember.listing_id.asc())
+            .all()
+        )
+
+        listings_by_product_id: dict[int, list[FilterAssignmentListingRow]] = {}
+        for product_id, listing_id, source_title, source_category_raw, source_tags, source_key in listing_rows:
+            listings_by_product_id.setdefault(int(product_id), []).append(
+                FilterAssignmentListingRow(
+                    listing_id=int(listing_id),
+                    source_title=str(source_title or ""),
+                    source_category_raw=source_category_raw,
+                    source_tags=source_tags,
+                    source_key=str(source_key) if source_key is not None else None,
+                )
+            )
+
+        return [
+            FilterAssignmentProductRow(
+                product_id=int(product_id),
+                gender=str(gender or "unisex"),
+                primary_source_key=str(primary_source_key) if primary_source_key is not None else None,
+                listings=listings_by_product_id.get(int(product_id), []),
+            )
+            for product_id, gender, primary_source_key in product_rows
+        ]
 
     def list_active_product_ids_page(self, *, limit: int, offset: int) -> list[int]:
         return [
